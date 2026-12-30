@@ -14,7 +14,7 @@ pub enum Kind {
     Word,
     /// Spreadsheets: .xlsx .xls .ods .csv …
     Sheet,
-    /// Presentations: .pptx .ppt .odp
+    /// Presentations: .pptx .pptm .potx .ppsx
     Slides,
     Pdf,
 }
@@ -40,7 +40,7 @@ impl Kind {
             .unwrap_or_default();
         Self::from_extension(&ext).ok_or_else(|| {
             CliError::new("unsupported_format", format!("{}: unknown file type `.{ext}`", path.display()))
-                .suggest("use .docx/.odt/.rtf/.md/.txt (documents), .xlsx/.ods/.csv (spreadsheets), .pptx/.odp (presentations) or .pdf")
+                .suggest("use .docx/.odt/.rtf/.md/.txt (documents), .xlsx/.ods/.csv (spreadsheets), .pptx/.pptm/.potx/.ppsx (presentations) or .pdf")
         })
     }
 
@@ -49,7 +49,7 @@ impl Kind {
             "docx" | "docm" | "dotx" | "doc" | "odt" | "rtf" | "md" | "markdown" | "txt"
             | "text" | "html" | "htm" | "tex" | "json" => Kind::Word,
             "xlsx" | "xlsm" | "xltx" | "xls" | "ods" | "csv" | "tsv" => Kind::Sheet,
-            "pptx" | "pptm" | "potx" | "ppt" | "odp" => Kind::Slides,
+            "pptx" | "pptm" | "potx" | "ppsx" | "ppt" | "odp" => Kind::Slides,
             "pdf" => Kind::Pdf,
             _ => return None,
         })
@@ -102,6 +102,11 @@ pub enum Doc {
         automation: Box<pdfcraft_automation::Automation>,
         id: u64,
     },
+}
+
+fn slide_save_format(extension: &str) -> bool {
+    deckcraft_engine::cmd::file::WRITABLE_EXTENSIONS.contains(&extension)
+        && !matches!(extension, "png" | "jpeg" | "jpg")
 }
 
 fn engine(e: impl std::fmt::Display) -> CliError {
@@ -212,8 +217,16 @@ impl Doc {
                 if let Some(p) = password {
                     params["password"] = json!(p);
                 }
-                s.execute("file.open", &params)
-                    .map_err(|e| password_or(e.to_string(), password))?;
+                s.execute("file.open", &params).map_err(|e| {
+                    let error = e.to_string();
+                    if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("ppt") || ext.eq_ignore_ascii_case("odp"))
+                        && error.ends_with("not a presentation DeckCraft can read")
+                    {
+                        return CliError::new("unsupported_format", format!("{} requires conversion to PPTX", path.display()))
+                            .suggest("Open this file in the Weave Office desktop app to convert a copy with local LibreOffice, or save as .pptx first");
+                    }
+                    password_or(error, password)
+                })?;
                 Doc::Slides(Box::new(s))
             }
             Kind::Pdf => {
@@ -275,6 +288,85 @@ impl Doc {
         }
     }
 
+    /// Raw engine commands inside a batch or preview may edit in memory, but only
+    /// finish() may commit. Some commands otherwise save immediately, even by
+    /// defaulting to the open file when no output path was supplied.
+    pub fn execute_staged(
+        &mut self,
+        source: &Path,
+        id: &str,
+        params: Value,
+    ) -> Result<Value, CliError> {
+        if matches!(
+            id,
+            "file.save"
+                | "file.saveAs"
+                | "file.saveTemplate"
+                | "file.print"
+                | "file.printPdf"
+                | "file.recovery.save"
+                | "file.recovery.discard"
+                | "file.open"
+                | "file.openBytes"
+                | "file.new"
+                | "file.newFromTemplate"
+                | "file.close"
+                | "file.closeDocument"
+                | "file.adopt"
+                | "file.rename"
+                | "doc_print"
+                | "doc_save"
+                | "doc_batch"
+                | "action_run"
+                | "command_run"
+                | "mailings.printDocuments"
+                | "font.add"
+                | "macro.run"
+                | "macro.debug"
+                | "automate.runScript"
+                | "file.printPreview"
+        ) || id.starts_with("file.export")
+            || id.starts_with("doc_export_")
+        {
+            return Err(CliError::new(
+                "invalid_params",
+                format!("`{id}` cannot run as a staged edit"),
+            )
+            .suggest("use document edits only, then --out to save a copy or export separately"));
+        }
+        // Use the engines' own path checks for indirect writes. Keep reads available
+        // on the source volume for pictures and other referenced files.
+        let absolute = std::path::absolute(source)?;
+        let root = absolute
+            .ancestors()
+            .last()
+            .ok_or_else(|| CliError::new("io", "missing source root"))?;
+        match self {
+            Self::Word(_) => {
+                use wordcraft_engine::file_access::{AutomationRoots, confine};
+                let roots = AutomationRoots::new(Some(root), None).map_err(engine)?;
+                confine(roots.as_ref(), || self.execute(id, params))
+            }
+            Self::Slides(_) => {
+                use deckcraft_engine::file_access::{AutomationRoots, confine};
+                let roots = AutomationRoots::new(&[root.to_path_buf()], &[]).map_err(engine)?;
+                confine(roots.as_ref(), || self.execute(id, params))
+            }
+            Self::Pdf { automation, .. } => {
+                use pdfcraft_automation::file_access::AutomationRoots;
+                let roots = AutomationRoots::new(Some(root), None).map_err(engine)?;
+                **automation = std::mem::take(&mut **automation).with_automation_roots(roots);
+                let result = self.execute(id, params);
+                if let Self::Pdf { automation, .. } = self {
+                    **automation = std::mem::take(&mut **automation).with_automation_roots(None);
+                }
+                result
+            }
+            // GridCraft's path-writing commands are the file commands checked above.
+            Self::Sheet(_) => self.execute(id, params),
+        }
+    }
+
     fn knows(&self, id: &str) -> bool {
         match self {
             Doc::Word(s) => {
@@ -284,6 +376,12 @@ impl Doc {
             Doc::Slides(s) => s.commands().iter().any(|c| c.id == id),
             Doc::Pdf { .. } => pdfcraft_automation::tools().iter().any(|t| t.name == id),
         }
+    }
+
+    /// DeckCraft leaves a repaired presentation untitled after skipping damaged parts.
+    /// No raw file command or automatic save may write that partial model over the input.
+    pub(crate) fn detached_slides(&self) -> bool {
+        matches!(self, Doc::Slides(s) if s.active().is_some_and(|d| d.path.is_none()))
     }
 
     /// Whether the document has changes not yet on disk.
@@ -306,9 +404,52 @@ impl Doc {
         }
     }
 
+    fn check_destination(&self, path: &Path, ext: &str) -> Result<(), CliError> {
+        let writable = match (self, ext) {
+            (Doc::Word(_), "doc" | "dot") => "docx",
+            (Doc::Sheet(_), "xls" | "ods" | "xlsb") => "xlsx",
+            (Doc::Slides(_), "ppt" | "odp" | "pptm") => "pptx",
+            _ => return Ok(()),
+        };
+        Err(CliError::new(
+            "unsupported_format",
+            format!(
+                "{}: cannot save this document in .{ext} format",
+                path.display()
+            ),
+        )
+        .suggest(format!(
+            "choose a .{writable} destination such as copy.{writable}"
+        )))
+    }
+
     /// Write the document to `path`, in the format its extension names. The caller makes the
     /// write atomic (`crate::save`).
     pub fn write(&mut self, path: &Path) -> Result<(), CliError> {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        self.check_destination(path, &ext)?;
+        // The PDF writer always emits PDF. DeckCraft falls back to its native JSON
+        // when it does not recognize a suffix, including .ppt and .odp.
+        match self {
+            Self::Pdf { .. } if ext != "pdf" => {
+                return Err(
+                    CliError::new("unsupported_format", "PDF edits must be saved as .pdf")
+                        .suggest("use export to convert a PDF"),
+                );
+            }
+            Self::Slides(_) if !slide_save_format(&ext) => {
+                return Err(CliError::new(
+                    "unsupported_format",
+                    format!("cannot save slides as .{ext}"),
+                )
+                .suggest("use --out presentation.pptx"));
+            }
+            _ => {}
+        }
         let text = path.to_string_lossy().into_owned();
         match self {
             Doc::Word(s) => s
@@ -339,7 +480,8 @@ impl Doc {
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase)
             .unwrap_or_default();
-        let picture = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "svg");
+        self.check_destination(path, &ext)?;
+        let picture = matches!(ext.as_str(), "png" | "jpg" | "jpeg");
         match self {
             Doc::Word(s) if ext == "png" => s
                 .run(
@@ -348,12 +490,19 @@ impl Doc {
                 )
                 .map_err(engine),
             Doc::Word(s) => s.run("file.save", &json!({"path": text})).map_err(engine),
+            Doc::Sheet(s) if matches!(ext.as_str(), "csv" | "htm" | "html" | "tsv") => {
+                // The interactive engine may append ".html" or ".csv" to a name
+                // such as report.htm or Sales.CSV. Keep the caller's exact path.
+                let active = s.active().ok_or_else(|| engine("no active workbook"))?;
+                let bytes = gridcraft_engine::io::save_bytes(&active.wb, &text).map_err(engine)?;
+                crate::save::write_bytes_atomic(path, &bytes)?;
+                Ok(json!({"path": text, "bytes": bytes.len()}))
+            }
             Doc::Sheet(s) => {
-                let id = match ext.as_str() {
-                    "pdf" => "file.exportPdf",
-                    "csv" => "file.exportCsv",
-                    "html" | "htm" => "file.exportHtml",
-                    _ => "file.save",
+                let id = if ext == "pdf" {
+                    "file.exportPdf"
+                } else {
+                    "file.save"
                 };
                 s.execute_headless(id, json!({"path": text}))
                     .map_err(engine)
@@ -365,8 +514,14 @@ impl Doc {
                 }
                 if picture || ext == "pdf" {
                     s.execute("file.export", &params).map_err(engine)
-                } else {
+                } else if slide_save_format(&ext) {
                     s.execute("file.saveAs", &params).map_err(engine)
+                } else {
+                    Err(CliError::new(
+                        "unsupported_format",
+                        format!("cannot export slides as .{ext}"),
+                    )
+                    .suggest("use .pptx, .pdf, .png, .jpg, .gif, .txt, .md or .rtf"))
                 }
             }
             Doc::Pdf { automation, id } => {
@@ -395,16 +550,24 @@ impl Doc {
                     let body = pdf_text(&v);
                     crate::save::write_bytes_atomic(path, body.as_bytes())?;
                     Ok(json!({"path": text}))
-                } else if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "rtf") {
+                } else if matches!(
+                    ext.as_str(),
+                    "docx" | "pptx" | "rtf" | "html" | "htm" | "md" | "markdown"
+                ) {
                     let v = automation
                         .call("doc_export_office", &json!({"doc": *id, "path": text}))
                         .map_err(pdf_error)?;
                     Ok(pdf_value(v))
-                } else {
+                } else if ext == "pdf" {
                     automation
                         .call("doc_save", &json!({"doc": *id, "path": text}))
                         .map(pdf_value)
                         .map_err(pdf_error)
+                } else {
+                    Err(
+                        CliError::new("unsupported_format", format!("cannot export PDF as .{ext}"))
+                            .suggest("use .pdf, .png, .txt, .md, .html, .docx, .pptx or .rtf"),
+                    )
                 }
             }
         }

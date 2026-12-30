@@ -644,3 +644,235 @@ fn document_text_goes_in_as_typed() {
         "{first:#} {second:#}"
     );
 }
+
+#[test]
+fn previews_and_batches_do_not_allow_an_early_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for (file, command) in [
+        ("a.docx", "file.save"),
+        ("b.xlsx", "file.saveAs"),
+        ("c.pptx", "file.save"),
+        ("d.pdf", "doc_save"),
+    ] {
+        ok(d, &["create", file]);
+        let before = std::fs::read(d.join(file)).unwrap();
+        let out = d.join(format!("copy-{file}"));
+        let path = format!("path={}", out.display());
+        let (_, e) = err(d, &["run", file, command, &path, "--dry-run"], "");
+        assert_eq!(e["code"], "invalid_params");
+        assert!(!out.exists());
+        let steps = json!([{"command":command, "params":{"path":out}}, {"command":"bad.command"}]);
+        let (_, e) = err(d, &["batch", file, "--keep-going"], &steps.to_string());
+        assert_eq!(e["code"], "batch_failed");
+        assert_eq!(e["details"]["results"][0]["status"], "failed");
+        assert!(!out.exists());
+        assert_eq!(std::fs::read(d.join(file)).unwrap(), before);
+    }
+    err(d, &["create", "no.docx", "--dry-run"], "");
+    assert!(!d.join("no.docx").exists());
+}
+
+#[test]
+fn pdf_exports_write_actual_markdown_and_html_and_refuse_wrong_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "p.pdf"]);
+    ok(
+        d,
+        &[
+            "run",
+            "p.pdf",
+            "page_add_text",
+            "page=1",
+            "text=Hello PDF",
+            "at:=[72,72]",
+        ],
+    );
+    for name in ["out.md", "out.markdown", "out.html", "out.htm"] {
+        ok(d, &["export", "p.pdf", name]);
+        let text = std::fs::read_to_string(d.join(name)).unwrap();
+        assert!(text.contains("Hello PDF"), "{name}: {text}");
+        assert!(!text.starts_with("%PDF"));
+        if name.contains(".htm") {
+            assert!(text.contains("<html"));
+        }
+    }
+    let before = std::fs::read(d.join("p.pdf")).unwrap();
+    for name in ["p.pdf", "bad.xlsx"] {
+        err(d, &["export", "p.pdf", name], "");
+    }
+    err(
+        d,
+        &[
+            "run",
+            "p.pdf",
+            "page_rotate",
+            "page=1",
+            "degrees=90",
+            "--out",
+            "bad.xlsx",
+        ],
+        "",
+    );
+    assert_eq!(std::fs::read(d.join("p.pdf")).unwrap(), before);
+    assert!(!d.join("bad.xlsx").exists());
+    ok(d, &["create", "deck.pptx"]);
+    err(d, &["export", "deck.pptx", "bad.odp"], "");
+    assert!(!d.join("bad.odp").exists());
+}
+
+#[test]
+fn successful_staged_edits_still_commit_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "p.pdf"]);
+    let steps = r#"[{"command":"page_add_text","params":{"page":1,"text":"One","at":[72,72]}}]"#;
+    let (code, reply) = cli(d, &["batch", "p.pdf", "--out", "copy.pdf"], steps);
+    assert_eq!(code, 0, "{reply}");
+    assert_eq!(ok(d, &["get", "copy.pdf", "/page[1]"])["text"], "One");
+    assert_eq!(ok(d, &["get", "p.pdf", "/page[1]"])["text"], "");
+}
+
+#[test]
+fn global_flags_select_cli_and_missing_output_values_fail_closed() {
+    assert!(is_cli(&["--json".into(), "info".into(), "r.docx".into()]));
+    assert!(is_cli(&[
+        "--dry-run".into(),
+        "batch".into(),
+        "r.docx".into()
+    ]));
+    assert!(!is_cli(&["--json".into(), "r.docx".into()]));
+    let dir = tempfile::tempdir().unwrap();
+    let (status, e) = err(
+        dir.path(),
+        &["run", "r.docx", "text.insert", "text=one", "--out"],
+        "",
+    );
+    assert_eq!(status, 2);
+    assert_eq!(e["code"], "usage");
+    assert!(e["message"].as_str().unwrap().contains("--out"));
+}
+
+#[cfg(unix)]
+#[test]
+fn edits_keep_permissions_and_symlinks_and_reject_aliased_copies() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "target.docx"]);
+    let target = d.join("target.docx");
+    let link = d.join("name.docx");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+    symlink("target.docx", &link).unwrap();
+    ok(d, &["run", "name.docx", "text.insert", "text=preserved"]);
+    assert!(link.is_symlink());
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert!(
+        ok(d, &["view", "target.docx", "text"])
+            .as_str()
+            .unwrap()
+            .contains("preserved")
+    );
+    std::fs::hard_link(&target, d.join("hard.docx")).unwrap();
+    symlink("missing.docx", d.join("broken.docx")).unwrap();
+    symlink("target.docx", d.join("wrong.pdf")).unwrap();
+    let before = std::fs::read(&target).unwrap();
+    for name in ["hard.docx", "name.docx", "wrong.pdf", "broken.docx"] {
+        err(d, &["export", "target.docx", name], "");
+    }
+    assert_eq!(std::fs::read(target).unwrap(), before);
+    assert!(!d.join("missing.docx").exists());
+}
+
+#[test]
+fn failed_write_and_exclusive_create_leave_the_destination_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("book.xlsx");
+    std::fs::write(&file, b"keep").unwrap();
+    let mut doc = Doc::blank(Kind::Sheet, None).unwrap();
+    assert_eq!(
+        save::create_doc(&mut doc, &file, false).unwrap_err().code,
+        "exists"
+    );
+    let mut pdf = Doc::blank(Kind::Pdf, None).unwrap();
+    assert!(save::save_doc(&mut pdf, &file).is_err());
+    assert_eq!(std::fs::read(&file).unwrap(), b"keep");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn spreadsheet_exports_honor_case_and_short_html_suffixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "sheet.xlsx"]);
+    ok(
+        d,
+        &["run", "sheet.xlsx", "cell.set", "cell=A1", "input=库存"],
+    );
+    for name in ["report.CSV", "report.htm", "report.HTML", "report.tsv"] {
+        ok(d, &["export", "sheet.xlsx", name]);
+        let data = std::fs::read_to_string(d.join(name)).unwrap();
+        assert!(data.contains("库存"));
+        assert_eq!(
+            data.contains("<table"),
+            name.to_ascii_lowercase().contains("htm")
+        );
+    }
+    assert_eq!(std::fs::read_dir(d).unwrap().count(), 5);
+}
+
+#[test]
+fn old_presentation_inputs_explain_how_to_convert_without_launching_other_apps() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["slides.PPT", "slides.odp"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, b"unrecognized slide deck").unwrap();
+        let (_, error) = err(dir.path(), &["info", name], "");
+        assert_eq!(error["code"], "unsupported_format");
+        assert!(error["suggestion"].as_str().unwrap().contains(".pptx"));
+        assert_eq!(std::fs::read(path).unwrap(), b"unrecognized slide deck");
+    }
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
+#[test]
+fn failed_saves_name_the_requested_output_and_suggest_writable_formats() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for (file, writable) in [
+        ("旧文件.doc", ".docx"),
+        ("prices.xls", ".xlsx"),
+        ("prices.ods", ".xlsx"),
+        ("talk.pptm", ".pptx"),
+    ] {
+        let (_, error) = err(d, &["create", file], "");
+        assert_eq!(error["code"], "unsupported_format");
+        assert!(error["message"].as_str().unwrap().contains(file), "{error}");
+        assert!(error["suggestion"].as_str().unwrap().contains(writable));
+        assert!(!error.to_string().contains(".weave-"));
+    }
+    ok(d, &["create", "book.xlsx"]);
+    let (_, error) = err(
+        d,
+        &[
+            "run",
+            "book.xlsx",
+            "cell.set",
+            "cell=A1",
+            "input=1",
+            "--out",
+            "错误.docx",
+        ],
+        "",
+    );
+    assert!(
+        error["message"].as_str().unwrap().contains("错误.docx"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains(".weave-"));
+    assert_eq!(std::fs::read_dir(d).unwrap().count(), 1);
+}

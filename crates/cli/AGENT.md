@@ -1,8 +1,10 @@
 # Weave Office CLI — guide for AI agents
 
 Create, read and change documents (.docx .odt .rtf .md .txt), spreadsheets (.xlsx .ods .csv),
-presentations (.pptx .odp) and PDFs with `weave-office <command>`. No window opens. The
+presentations (.pptx .pptm .potx .ppsx) and PDFs with `weave-office <command>`. No window opens. The
 commands drive the same engines as the editors, so files look exactly as they will in the app.
+
+For legacy .ppt and .odp inputs, ask the user to save a PPTX copy first. The desktop app can do this with local LibreOffice after confirmation. The CLI never launches LibreOffice. For a repaired presentation, inspect the remaining slides with `view` and save changes with `--out copy.pptx`.
 
 ## Rules
 
@@ -21,7 +23,10 @@ commands drive the same engines as the editors, so files look exactly as they wi
    Engine commands that depend on each other (select, then format) go into **one `batch`**.
 6. A `batch` is all or nothing: if any step fails, the file is left untouched and the error
    lists each step's status under `details.results`. Use `--dry-run` to try without writing,
-   `--out other.docx` to write a copy.
+   `--out other.docx` to write a copy. Both flags apply to `set`, `add`, `remove`, `run`
+   and `batch`. Keep file operations out of batches and previews. Commands that save,
+   print, switch documents or export directly can fail with `invalid_params`. Export
+   separately after a successful edit. Choose a destination distinct from the input.
 7. Paths are 1-based (`/body/p[1]`, `/slide[1]`, `/page[1]`). **Engine parameters keep each
    engine's own convention**: presentation `index`/`at` parameters are 0-based, PDF `page`
    parameters 1-based, spreadsheet cells A1-style.
@@ -130,6 +135,8 @@ weave-office run in.pdf text_find query=invoice --json
 weave-office set in.pdf '/page[1]' rotate=90 --out rotated.pdf --json
 weave-office add in.pdf '/page[1]' --type text text="Approved" x=400 y=40 --json
 weave-office export in.pdf page1.png --page 1
+weave-office export in.pdf notes.md
+weave-office export in.pdf notes.html
 weave-office view in.pdf text
 ```
 

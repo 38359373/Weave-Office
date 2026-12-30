@@ -87,9 +87,15 @@ const PATHS_HELP: &str = "Paths (1-based; / is the whole document)
 ";
 
 /// Whether `args` (the command line after the program name) asks for the CLI rather than the
-/// app: the first argument is a verb and not also the name of an existing file.
+/// app: the first argument after global flags is a verb, not an existing file.
 pub fn is_cli(args: &[OsString]) -> bool {
-    args.first()
+    args.iter()
+        .find(|arg| {
+            !matches!(
+                arg.to_str(),
+                Some("--json" | "--dry-run" | "--keep-going" | "--force" | "--save")
+            )
+        })
         .and_then(|a| a.to_str())
         .is_some_and(|first| VERBS.contains(&first) && !Path::new(first).exists())
 }
@@ -284,6 +290,11 @@ impl Opts {
         let mut it = args.iter();
         let value = |it: &mut std::slice::Iter<String>, flag: &str| {
             it.next()
+                .filter(|v| {
+                    flag == "--password"
+                        || (!v.starts_with("--")
+                            && !matches!(v.as_str(), "-o" | "-i" | "-t" | "-h"))
+                })
                 .cloned()
                 .ok_or_else(|| CliError::usage(format!("{flag} needs a value")))
         };
@@ -402,6 +413,16 @@ fn parse_param(word: &str) -> Result<(String, Value), CliError> {
 
 fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
     let verb = o.positional.first().map(String::as_str).unwrap_or("help");
+    if (o.dry_run || o.out.is_some())
+        && !matches!(verb, "run" | "batch" | "set" | "add" | "remove" | "help")
+    {
+        return Err(CliError::usage(
+            "--dry-run and --out apply to run, batch, set, add and remove",
+        ));
+    }
+    if o.commands.is_some() && o.input.is_some() {
+        return Err(CliError::usage("choose either --commands or --input"));
+    }
     match verb {
         "help" => help(o),
         "create" => create(o),
@@ -429,6 +450,7 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
             let mut doc = open(o, 1)?;
             let out = PathBuf::from(o.arg(2, "output file")?);
             o.no_more(3)?;
+            save::check_copy(Path::new(o.arg(1, "file")?), &out)?;
             let r = doc.export(&out, o.page)?;
             if !out.is_file() {
                 return Err(CliError::new(
@@ -495,7 +517,7 @@ fn create(o: &Opts) -> Result<Reply, CliError> {
     }
     let kind = Kind::from_path(&file)?;
     let mut doc = Doc::blank(kind, o.template.as_deref())?;
-    save::save_doc(&mut doc, &file)?;
+    save::create_doc(&mut doc, &file, o.force)?;
     Ok(
         Reply::text(json!({"file": file, "kind": kind.name()}), String::new())
             .note(format!("created {}", file.display())),
@@ -648,7 +670,11 @@ fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
     o.no_more(3)?;
     let params = params_of(o)?;
     let mut doc = Doc::open(&file, o.password.as_deref())?;
-    let result = doc.execute(&id, params)?;
+    let result = if o.dry_run || o.out.is_some() || doc.detached_slides() {
+        doc.execute_staged(&file, &id, params)?
+    } else {
+        doc.execute(&id, params)?
+    };
     let saved = finish(o, &mut doc, &file)?;
     let mut reply = Reply::data(json!({"command": id, "result": result, "saved": saved}));
     reply.text = Some(pretty(&result));
@@ -665,10 +691,18 @@ fn finish(o: &Opts, doc: &mut Doc, file: &Path) -> Result<Option<PathBuf>, CliEr
         return Ok(None);
     }
     if let Some(out) = &o.out {
+        save::check_copy(file, out)?;
         save::save_doc(doc, out)?;
         return Ok(Some(out.clone()));
     }
     if o.save || doc.dirty() {
+        if doc.detached_slides() {
+            return Err(CliError::new(
+                "invalid_path",
+                "a repaired or imported presentation cannot overwrite its source",
+            )
+            .suggest("use --out copy.pptx and review the copy for missing slides or media"));
+        }
         save::save_doc(doc, file)?;
         return Ok(Some(file.to_path_buf()));
     }
@@ -698,7 +732,7 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
             results.push(json!({"index": n + 1, "command": label, "status": "skipped"}));
             continue;
         }
-        match item.apply(&mut doc) {
+        match item.apply(&mut doc, &file) {
             Ok(v) => {
                 results.push(json!({"index": n + 1, "command": label, "status": "ok", "result": v}))
             }
@@ -789,9 +823,9 @@ impl Item {
             Item::Remove(p) => format!("remove {p}"),
         }
     }
-    fn apply(&self, doc: &mut Doc) -> Result<Value, CliError> {
+    fn apply(&self, doc: &mut Doc, file: &Path) -> Result<Value, CliError> {
         match self {
-            Item::Command(id, params) => doc.execute(id, params.clone()),
+            Item::Command(id, params) => doc.execute_staged(file, id, params.clone()),
             Item::Get(p) => view::get(doc, p),
             Item::Set(p, props) => edit::set(doc, p, props),
             Item::Add {
