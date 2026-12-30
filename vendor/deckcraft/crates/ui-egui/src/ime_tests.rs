@@ -1640,7 +1640,14 @@ fn font_install_early_return_suspends_without_a_speculative_token_and_rearms_onc
     // under test does not depend on them.
     let input = h.input_mut().take();
     let ctx = h.ctx.clone();
+    // A cold style flag alone no longer triggers a reinstall when the
+    // editor's faces are already present. Simulate a host that has drawn
+    // its header with a different atlas: egui must defer the new faces.
+    ctx.set_fonts(egui::FontDefinitions::default());
     ctx.begin_pass(input);
+    ctx.fonts_mut(|fonts| {
+        fonts.layout_no_wrap("Host".into(), FontId::default(), egui::Color32::BLACK);
+    });
     ctx.root_ui(|ui| h.state_mut().ui(ui));
     assert!(ctx.will_discard(), "the font-install pass is a discarded pass under the normal budget");
     let pass = ctx.end_pass();

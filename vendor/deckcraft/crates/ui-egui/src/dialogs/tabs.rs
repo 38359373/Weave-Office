@@ -1,4 +1,5 @@
 use super::{Dialog, SlideApp, Ui, Value, buttons, field, json, num, vec2};
+use crate::localization::tr;
 
 const TAB_KINDS: [(&str, &str); 4] = [("l", "Left"), ("ctr", "Center"), ("r", "Right"), ("dec", "Decimal")];
 
@@ -26,51 +27,66 @@ pub(super) fn tabs_dialog(app: &mut SlideApp, ui: &mut Ui, d: &mut Dialog) -> bo
         .collect();
     field(ui, d, "Default tab stops (in):", "default", "1");
     ui.add_space(6.0);
-    ui.label("Tab stops:");
+    ui.label(tr(ui.ctx(), "Tab stops:"));
     let mut remove = None;
-    egui::Grid::new("tab_stops").num_columns(3).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
-        if stops.is_empty() {
-            ui.label("(none)");
-            ui.end_row();
-        }
-        for (i, (pos, align)) in stops.iter().enumerate() {
-            ui.label(format!("{pos:.2}\""));
-            ui.label(TAB_KINDS.iter().find(|k| k.0 == align).map(|k| k.1).unwrap_or("Left"));
-            if ui.small_button("Clear").on_hover_text(format!("Clear the tab at {pos:.2}\"")).clicked() {
-                remove = Some(i);
+    // Keep the centred dialog and its Clear buttons still when a stop is added.
+    // A long ruler scrolls inside this list, leaving Set and OK within reach.
+    let zh = crate::localization::enabled(ui.ctx());
+    let height = (ui.ctx().content_rect().height() - 405.0).clamp(54.0, 128.0);
+    let reveal = d.fields.remove("reveal_stop").and_then(|s| s.parse::<f64>().ok());
+    egui::ScrollArea::vertical().id_salt("tab_list").max_height(height).min_scrolled_height(height).auto_shrink([false, false]).show(ui, |ui| {
+        egui::Grid::new("tab_stops").num_columns(3).spacing(vec2(12.0, 4.0)).show(ui, |ui| {
+            if stops.is_empty() {
+                ui.label(tr(ui.ctx(), "(none)"));
+                ui.end_row();
             }
-            ui.end_row();
-        }
+            for (i, (pos, align)) in stops.iter().enumerate() {
+                let row = ui.label(format!("{pos:.2}\""));
+                if reveal == Some(*pos) {
+                    row.scroll_to_me(None);
+                }
+                ui.label(tr(ui.ctx(), TAB_KINDS.iter().find(|k| k.0 == align).map(|k| k.1).unwrap_or("Left")));
+                if ui
+                    .small_button(tr(ui.ctx(), "Clear"))
+                    .on_hover_text(if zh { format!("清除 {pos:.2} 英寸处的制表位") } else { format!("Clear the tab at {pos:.2}\"") })
+                    .clicked()
+                {
+                    remove = Some(i);
+                }
+                ui.end_row();
+            }
+        });
     });
     if let Some(i) = remove {
         stops.remove(i);
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        let l = ui.label("Tab stop position (in):");
+        let l = ui.label(tr(ui.ctx(), "Tab stop position (in):"));
         let mut v = d.get("newpos", "");
         ui.add(egui::TextEdit::singleline(&mut v).desired_width(60.0)).labelled_by(l.id);
         d.fields.insert("newpos".into(), v);
     });
     let cur = d.get("newalign", "l");
     ui.horizontal(|ui| {
-        ui.label("Alignment:");
+        ui.label(tr(ui.ctx(), "Alignment:"));
         for (k, label) in TAB_KINDS {
-            if ui.radio(cur == k, label).clicked() {
+            if ui.radio(cur == k, tr(ui.ctx(), label)).clicked() {
                 d.fields.insert("newalign".into(), k.into());
             }
         }
     });
     ui.horizontal(|ui| {
-        if ui.button("Set").clicked()
+        if ui.button(tr(ui.ctx(), "Set")).clicked()
             && let Some(p) = Some(num(d, "newpos", f64::NAN)).filter(|v| v.is_finite() && *v >= 0.0 && *v <= 56.0)
         {
             stops.retain(|(q, _)| (q - p).abs() > 0.005);
             stops.push((p, d.get("newalign", "l")));
             stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+            d.fields.insert("reveal_stop".into(), p.to_string());
             d.fields.insert("newpos".into(), String::new());
         }
-        if ui.button("Clear All").clicked() {
+        if ui.button(tr(ui.ctx(), "Clear All")).clicked() {
             stops.clear();
         }
     });

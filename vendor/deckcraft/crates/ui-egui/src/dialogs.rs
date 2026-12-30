@@ -6,6 +6,7 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::{Value, json};
 
 use crate::SlideApp;
+use crate::localization::tr;
 use crate::theme::{self, Tokens};
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -83,7 +84,7 @@ pub fn show(app: &mut SlideApp, ctx: &egui::Context) {
     let Some(mut d) = app.dialog.take() else { return };
     let mut open = true;
     let mut close = false;
-    let mut window = egui::Window::new(title(&d.id))
+    let mut window = egui::Window::new(tr(ctx, title(&d.id)))
         .id(egui::Id::unique(("dialog", d.id.clone())))
         .frame(theme::dialog_frame(ctx))
         .collapsible(false)
@@ -137,13 +138,21 @@ fn buttons(ui: &mut Ui, ok_label: &str) -> (bool, bool) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let t = Tokens::get(ui.ctx());
             if ui
-                .add(egui::Button::new(egui::RichText::new(ok_label).color(t.accent_text)).fill(t.accent).corner_radius(4).min_size(vec2(84.0, 32.0)))
+                .add(
+                    egui::Button::new(egui::RichText::new(tr(ui.ctx(), ok_label)).color(t.accent_text))
+                        .fill(t.accent)
+                        .corner_radius(4)
+                        .min_size(vec2(84.0, 32.0)),
+                )
                 .clicked()
                 || ui.input(|i| i.key_pressed(egui::Key::Enter))
             {
                 ok = true;
             }
-            if ui.add(egui::Button::new("Cancel").stroke(Stroke::new(1.0, t.border)).corner_radius(4).min_size(vec2(84.0, 32.0))).clicked() {
+            if ui
+                .add(egui::Button::new(tr(ui.ctx(), "Cancel")).stroke(Stroke::new(1.0, t.border)).corner_radius(4).min_size(vec2(84.0, 32.0)))
+                .clicked()
+            {
                 cancel = true;
             }
         });
@@ -156,7 +165,7 @@ fn buttons(ui: &mut Ui, ok_label: &str) -> (bool, bool) {
 fn field(ui: &mut Ui, d: &mut Dialog, label: &str, key: &str, default: &str) {
     let mut v = d.get(key, default);
     ui.horizontal(|ui| {
-        let l = ui.add_sized(vec2(120.0, 20.0), egui::Label::new(label));
+        let l = ui.add_sized(vec2(120.0, 20.0), egui::Label::new(tr(ui.ctx(), label)));
         ui.add(egui::TextEdit::singleline(&mut v).desired_width(180.0)).labelled_by(l.id);
     });
     d.fields.insert(key.into(), v);
@@ -164,7 +173,7 @@ fn field(ui: &mut Ui, d: &mut Dialog, label: &str, key: &str, default: &str) {
 
 fn check(ui: &mut Ui, d: &mut Dialog, label: &str, key: &str, default: bool) -> bool {
     let mut v = d.get(key, if default { "1" } else { "0" }) == "1";
-    ui.checkbox(&mut v, label);
+    ui.checkbox(&mut v, tr(ui.ctx(), label));
     d.fields.insert(key.into(), if v { "1".into() } else { "0".into() });
     v
 }
