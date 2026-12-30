@@ -15,12 +15,17 @@ impl SlideApp {
         self.hosted_zh_hans = language.eq_ignore_ascii_case("zh-hans") || language.eq_ignore_ascii_case("zh-cn");
     }
 
+    /// Let the host own the viewport transition and keep reading / windowed shows in place.
+    pub fn hosted_fullscreen_show(&self) -> bool {
+        self.show.as_ref().zip(self.session.active()).is_some_and(|(show, doc)| crate::show::show_fills_screen(show.reading, &doc.doc.show.show_type))
+    }
+
     /// Whether an editor-owned modal must finish before an external host navigation command.
     /// Reuse the editor's modal classification (including its command palette); ordinary task
     /// panes remain non-blocking. Keep editor logic/UI and dialog-generated host requests
     /// running, and route application quit through the host's save transaction.
     pub fn hosted_blocks_host_navigation(&self) -> bool {
-        self.dialog.as_ref().is_some_and(|dialog| dialog.modal()) || self.palette.is_some() || self.opening.is_some()
+        self.hosted_fullscreen_show() || self.dialog.as_ref().is_some_and(|dialog| dialog.modal()) || self.palette.is_some() || self.opening.is_some()
     }
 
     pub fn hosted_logic(&mut self, ctx: &egui::Context) {

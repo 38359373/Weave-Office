@@ -34,7 +34,15 @@ pub fn note_missing_fonts(app: &mut SlideApp) {
     if !app.fonts_noted.insert(d.uid) {
         return;
     }
-    if let Some(text) = missing_fonts_message(&d.missing_fonts) {
+    let fonts = &d.missing_fonts;
+    let message = if app.hosted_zh_hans && !fonts.is_empty() {
+        let names = fonts[..fonts.len().min(3)].join("、");
+        let more = if fonts.len() > 3 { format!("等 {} 种字体", fonts.len()) } else { String::new() };
+        Some(format!("本机缺少 {names}{more}，已用相近字体显示。"))
+    } else {
+        missing_fonts_message(fonts)
+    };
+    if let Some(text) = message {
         app.toast = Some(Toast { text, at: crate::now_ms() });
     }
 }

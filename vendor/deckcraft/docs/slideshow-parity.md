@@ -1,5 +1,7 @@
 # Slide show and presenter view: parity with PowerPoint
 
+> **Last updated** 2026-12-30 · Weave Office integration · Hosted slide show and Reading View.
+
 > **Last reviewed:** 2026-10-14 · **Last updated:** 2026-10-27 · **Change:** minor (Set Up Slide Show ▸ Keep mouse cursor visible, #1445; previous: minor, Ctrl+wheel zooms the show around the pointer, #1286; previous: major, community PR wave 2026-10-14: interactive decks, laser pointer, See All Slides and zoom, go-to-slide number, custom show playback, presenter timer, clock, notes size and keyboard, Show Media Controls, swipe; breadth 68%; duplicated rows and headers folded; previous: major, created) · **Target:** Microsoft PowerPoint for Mac 16.113 (Microsoft 365)
 
 Presenting is the job PowerPoint is hired for. This doc covers the show window, presenter view,
@@ -66,6 +68,8 @@ ready** (estimated), **10–16 h** to parity.
 
 Reading View in a window with navigation: present (checklist row done).
 
+The Weave Office host honours the selected show type. Full-screen playback uses the entire workspace and restores the previous window state on exit. Reading View and shows set to be browsed in a window keep their window controls.
+
 ## Estimates
 
 | Work | Hours |
@@ -79,6 +83,7 @@ Reading View in a window with navigation: present (checklist row done).
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-30 | minor | Weave Office · Hosted slide show and Reading View. |
 | 2026-10-27 | minor | Set Up Slide Show ▸ Keep mouse cursor visible: full-screen shows keep a still pointer, so clickable choices stay targetable; Reading View unchanged (#1445) |
 | 2026-10-22 | minor | See All Slides from presenter view opens in presenter view, not on the audience screen (#1130) |
 | 2026-10-14 | trivial | Community PR wave folded: one media playback row, the presenter pen/laser row matches the laser that exists, estimates keep only the open work (~9–16 h); checklist breadth 68% |

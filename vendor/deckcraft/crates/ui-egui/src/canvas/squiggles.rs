@@ -250,6 +250,7 @@ pub fn lang_name(tag: &str) -> String {
 /// so state the fallback explicitly (and never skip the row).
 pub fn display_lang_name(ctx: &egui::Context, tag: &str) -> String {
     let name = lang_name(tag);
+    let name = crate::localization::tr(ctx, &name).to_owned();
     if ctx.fonts_mut(|f| f.has_glyphs(&egui::FontId::proportional(13.0), &name)) { name } else { tag.to_string() }
 }
 
