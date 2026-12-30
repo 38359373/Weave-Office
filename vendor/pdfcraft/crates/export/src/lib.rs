@@ -22,10 +22,10 @@ mod as_markdown;
 mod as_rtf;
 mod layout;
 
-pub use as_docx::docx;
 pub(crate) use as_docx::hex;
 #[cfg(test)]
 use as_docx::{MAX_MEDIA, docx_table};
+pub use as_docx::{docx, limit_media};
 pub(crate) use as_html::esc;
 pub use as_html::html;
 #[cfg(test)]
@@ -34,7 +34,7 @@ pub use as_markdown::markdown;
 #[cfg(test)]
 use as_markdown::{emphasis, paragraph};
 pub use as_rtf::rtf;
-pub use layout::{Block, Cell, Image, Page, Table};
+pub use layout::{Block, Cell, Image, ImageLayer, Page, Table};
 #[cfg(test)]
 use layout::{LOOKUP_STEPS, MAX_COLS, body_size};
 pub(crate) use layout::{Run, paragraphs, tables};

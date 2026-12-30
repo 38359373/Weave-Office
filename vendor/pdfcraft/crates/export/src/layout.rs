@@ -20,9 +20,44 @@ pub struct Block {
     pub space_around: [bool; 2],
 }
 
+impl Block {
+    /// Top-left position, unrotated size and clockwise angle for editable Office shapes.
+    pub(crate) fn placement(&self, height: f64, limit: f64) -> (f64, f64, f64, f64, f64) {
+        let layout_number = |v: f64| if v.is_finite() { v.clamp(-limit, limit) } else { 0. };
+        let rotation = layout_number(-self.rotation).rem_euclid(360.0);
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let (bw, bh) = (layout_number(self.rect[2] - self.rect[0]).max(1.0), layout_number(self.rect[3] - self.rect[1]).max(1.0));
+        let h = if self.rotation.abs() > 0.1 { layout_number(self.size).max(1.0) } else { bh };
+        // Recover the unrotated width from the axis-aligned box. Use the larger axis so
+        // quarter turns and 45-degree watermarks do not divide by (nearly) zero.
+        let w = if self.rotation.abs() <= 0.1 {
+            bw
+        } else if cos.abs() >= sin.abs() {
+            (bw - h * sin.abs()) / cos.abs()
+        } else {
+            (bh - h * cos.abs()) / sin.abs()
+        };
+        let w = layout_number(w).max(1.0);
+        let (x, y) = (layout_number(self.rect[0] + (bw - w) / 2.0), layout_number(height - self.rect[3] + (bh - h) / 2.0));
+        (x, y, w, h, rotation)
+    }
+}
+
+/// Where to draw a picture on the editable page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageLayer {
+    #[default]
+    Picture,
+    /// A watermark below the document content.
+    Behind,
+    /// A transparent signature, stamp or visible markup.
+    Over,
+}
+
 /// An image of a page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Image {
+    pub layer: ImageLayer,
     /// "png" or "jpg".
     pub ext: &'static str,
     /// Shared: a picture drawn in many places is held once.
@@ -43,6 +78,28 @@ pub struct Page {
     /// The colour the whole page is painted before its content (a page background), as sRGB
     /// components in 0..=1; `None` for a page with no background of its own.
     pub background: Option<[f64; 3]>,
+}
+
+impl Page {
+    /// Tables in reading order and a flag for each block already included in one.
+    /// Hosts can reuse the same grid detection as the Office writers.
+    pub fn detected_tables(&self) -> (Vec<Table>, Vec<bool>) {
+        tables(&self.blocks)
+    }
+
+    /// Text outside the tables, grouped into the same inline runs as the Word writer.
+    /// A font change in a heading should not start a new spreadsheet column.
+    pub fn remaining_lines(&self, consumed: &[bool]) -> Vec<Block> {
+        paragraphs(&self.blocks, consumed)
+            .into_iter()
+            .filter_map(|runs| {
+                let mut line = runs.first()?.block.clone();
+                line.rect[2] = runs.last()?.block.rect[2];
+                line.text = runs.into_iter().map(|run| run.text).collect();
+                (!line.text.trim().is_empty()).then_some(line)
+            })
+            .collect()
+    }
 }
 
 /// One cell of a detected table. `span` is how many grid columns the cell covers (a header
@@ -138,15 +195,9 @@ const INLINE_GAP: f64 = 0.5;
 /// page laid out so that many end at the same place stays quick.
 const CONTINUATION_PROBE: usize = 64;
 
-/// Per block, whether it continues another on the same line: it starts where that one ends (up to
+/// Per block, the nearest block it continues on the same line: it starts where that one ends (up to
 /// [`INLINE_GAP`] later, or a point earlier for rounding), so it is the same line of text running
 /// on (a link inside a sentence, a superscript), not a cell of its own.
-fn continuations(blocks: &[Block]) -> Vec<bool> {
-    continued_from(blocks).into_iter().map(|from| from.is_some()).collect()
-}
-
-/// Per block, the block it continues on the same line (see [`continuations`]): of those it could
-/// continue, the one that ends nearest to where it starts.
 fn continued_from(blocks: &[Block]) -> Vec<Option<usize>> {
     let mut by_end: Vec<(f64, usize)> = blocks.iter().enumerate().map(|(i, b)| (b.rect[2], i)).collect();
     by_end.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -248,13 +299,20 @@ fn is_cell_like(b: &Block) -> bool {
     (b.rect[3] - b.rect[1]) <= b.size * 5.0 && !b.text.trim().is_empty()
 }
 
+mod amounts;
+
 /// Detect tables in a page's blocks from their text layout: columns are left edges shared by
 /// several short blocks, rows are blocks whose vertical spans overlap. Returns the tables and,
 /// per block, whether a table consumed it (so `items` can drop it from the paragraph flow).
 pub(crate) fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
     let mut consumed = vec![false; blocks.len()];
+    let from = continued_from(blocks);
+    let mut order: Vec<usize> = (0..blocks.len()).collect();
+    order.sort_by(|a, b| blocks[*b].rect[3].total_cmp(&blocks[*a].rect[3]).then(blocks[*a].rect[0].total_cmp(&blocks[*b].rect[0])));
+    let pos = amounts::positions(blocks, &from, &order);
     // Candidate columns: cluster the left edges of cell-like blocks.
-    let mut xs: Vec<(f64, usize)> = blocks.iter().enumerate().filter(|(_, b)| is_cell_like(b)).map(|(i, b)| (b.rect[0], i)).collect();
+    let mut xs: Vec<(f64, usize)> =
+        blocks.iter().enumerate().filter(|(i, b)| !pos[*i].attached && is_cell_like(b)).map(|(i, _)| (pos[i].left, i)).collect();
     xs.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut cols: Vec<(f64, Vec<usize>)> = Vec::new(); // (left edge, member block indices)
     for (x, i) in xs {
@@ -286,14 +344,12 @@ pub(crate) fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
     };
     // Assign every cell-like block to its nearest column (within tolerance).
     let mut rows: Vec<Vec<(usize, usize)>> = Vec::new(); // (column index, block index), top to bottom
-    let mut order: Vec<usize> = (0..blocks.len()).collect();
-    order.sort_by(|a, b| blocks[*b].rect[3].total_cmp(&blocks[*a].rect[3]).then(blocks[*a].rect[0].total_cmp(&blocks[*b].rect[0])));
     for &bi in &order {
         let b = &blocks[bi];
-        if !is_cell_like(b) {
+        if pos[bi].attached || !is_cell_like(b) {
             continue;
         }
-        let Some(ci) = column_at(b.rect[0]) else { continue };
+        let Some(ci) = column_at(pos[bi].left) else { continue };
         let joins = rows
             .last()
             .and_then(|row| row.first())
@@ -330,7 +386,7 @@ pub(crate) fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
             run.clear();
             return;
         }
-        let right = used.iter().map(|&i| blocks[i].rect[2]).fold(f64::MIN, f64::max) + COL_TOL;
+        let right = used.iter().map(|i| pos[*i].right).fold(f64::MIN, f64::max) + COL_TOL;
         let mut rows_out = Vec::new();
         let mut slots: Vec<Option<(Cell, Vec<usize>)>> = vec![None; ncols];
         for row in run.drain(..) {
@@ -339,16 +395,25 @@ pub(crate) fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
             }
             for (_ci, bi) in row {
                 let b = &blocks[bi];
-                let Some(slot) = edges.iter().position(|e| (*e - b.rect[0]).abs() <= COL_TOL) else { continue };
-                let span = edges[slot + 1..].iter().filter(|e| **e > b.rect[0] + COL_TOL && **e < b.rect[2] - COL_TOL).count() + 1;
-                let cell = Cell { text: b.text.trim().to_string(), size: b.size, bold: b.bold, italic: b.italic, color: b.color, span };
+                let Some(slot) = edges.iter().position(|e| (*e - pos[bi].left).abs() <= COL_TOL) else { continue };
+                let span = edges[slot + 1..].iter().filter(|e| **e > pos[bi].left + COL_TOL && **e < pos[bi].right - COL_TOL).count() + 1;
+                let mut cell = Cell { text: b.text.trim().to_string(), size: b.size, bold: b.bold, italic: b.italic, color: b.color, span };
+                let tail = pos[bi].suffix;
+                if let Some(i) = tail {
+                    cell.text.push_str(blocks[i].text.trim());
+                }
                 match slots.get_mut(slot) {
                     Some(Some((c, sources))) => {
                         c.text.push(' ');
                         c.text.push_str(&cell.text);
                         sources.push(bi);
+                        sources.extend(tail);
                     }
-                    Some(empty @ None) => *empty = Some((cell, vec![bi])),
+                    Some(empty @ None) => {
+                        let mut sources = vec![bi];
+                        sources.extend(tail);
+                        *empty = Some((cell, sources));
+                    }
                     None => continue,
                 }
             }
@@ -391,8 +456,8 @@ pub(crate) fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
     // hold a single cell wide enough to span two columns (a header band, a totals row) join
     // the table; other single-column rows (captions, following text) stay paragraphs.
     let spans_run = |edges: &[f64], bi: usize| -> bool {
-        let b = &blocks[bi];
-        edges.iter().any(|e| (*e - b.rect[0]).abs() <= COL_TOL) && edges.iter().any(|e| *e > b.rect[0] + COL_TOL && *e < b.rect[2] - COL_TOL)
+        edges.iter().any(|e| (*e - pos[bi].left).abs() <= COL_TOL)
+            && edges.iter().any(|e| *e > pos[bi].left + COL_TOL && *e < pos[bi].right - COL_TOL)
     };
     let run_edges = |run: &[Vec<(usize, usize)>]| -> Vec<f64> {
         let mut es: Vec<f64> =
@@ -401,13 +466,12 @@ pub(crate) fn tables(blocks: &[Block]) -> (Vec<Table>, Vec<bool>) {
         es.dedup_by(|a, b| (*a - *b).abs() <= COL_TOL);
         es
     };
-    let cont = continuations(blocks);
     let qual: Vec<bool> = rows
         .iter()
         .map(|row| {
             // A block that continues another adds no column of its own, and the cells of a table row
             // sit side by side: blocks that overlap are a paragraph's lines, not cells (#2806).
-            let cells: Vec<(usize, usize)> = row.iter().copied().filter(|(_, bi)| !cont.get(*bi).copied().unwrap_or(false)).collect();
+            let cells: Vec<(usize, usize)> = row.iter().copied().filter(|(_, bi)| from[*bi].is_none()).collect();
             let mut spans: Vec<[f64; 2]> = cells.iter().filter_map(|(_, bi)| blocks.get(*bi)).map(|b| [b.rect[0], b.rect[2]]).collect();
             spans.sort_by(|a, b| a[0].total_cmp(&b[0]));
             let apart = spans.windows(2).all(|w| w[1][0] >= w[0][1] - COL_TOL);

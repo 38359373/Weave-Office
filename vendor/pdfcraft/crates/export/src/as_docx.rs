@@ -73,7 +73,7 @@ pub(crate) fn docx_table(t: &Table) -> String {
 /// Keep those pages as editable, absolutely positioned text boxes. Every other page, including
 /// one with a logo or a big title that sits clear of the text, flows as paragraphs and tables.
 fn positioned(page: &Page) -> bool {
-    if page.blocks.iter().any(|b| b.rotation.abs() > 0.1) {
+    if page.images.iter().any(|im| im.layer != crate::ImageLayer::Picture) || page.blocks.iter().any(|b| b.rotation.abs() > 0.1) {
         return true;
     }
     let body = body_size(std::slice::from_ref(page)).max(1.0);
@@ -119,10 +119,33 @@ pub(crate) const MAX_MEDIA: usize = 1000;
 const MAX_MEDIA_BYTES: usize = 512 << 20;
 
 /// Whether `im` can still be embedded: it has data, and the package stays within its limits.
-fn room_for(media: &[(String, &Image)], im: &Image) -> bool {
+pub(crate) fn room_for(media: &[(String, &Image)], im: &Image) -> bool {
     !im.bytes.is_empty()
         && media.len() < MAX_MEDIA
         && media.iter().map(|(_, m)| m.bytes.len()).fold(im.bytes.len(), usize::saturating_add) <= MAX_MEDIA_BYTES
+}
+
+/// Apply the same limits as the writers and report affected pages to checked callers.
+/// HTML embeds a data URI per occurrence but does not have a zip entry limit.
+pub fn limit_media(pages: &mut [Page], truncated: &mut Vec<usize>, packaged: bool) {
+    let mut remaining = MAX_MEDIA_BYTES;
+    let mut slots = if packaged { MAX_MEDIA } else { usize::MAX };
+    for (index, page) in pages.iter_mut().enumerate() {
+        let before = page.images.len();
+        page.images.retain(|im| {
+            if slots == 0 || im.bytes.is_empty() || im.bytes.len() > remaining {
+                return false;
+            }
+            slots -= 1;
+            remaining -= im.bytes.len();
+            true
+        });
+        if page.images.len() < before {
+            truncated.push(index);
+        }
+    }
+    truncated.sort_unstable();
+    truncated.dedup();
 }
 
 /// Points as EMU (12700 per point); non-finite values are 0.
@@ -143,28 +166,76 @@ fn picture_xml(n: usize, name: &str, (cx, cy): (i64, i64), rotation: Option<f64>
     )
 }
 
-fn positioned_page<'a>(page: &'a Page, media: &mut Vec<(String, &'a Image)>, shape_id: &mut usize) -> String {
+/// Keep the body of a signed form searchable. Group horizontal text by row,
+/// use paragraph spacing for the original baselines and tab stops for columns.
+/// Fall back to floating text for layouts a single text flow cannot represent.
+fn marked_body(page: &Page) -> Option<String> {
+    if !page.images.iter().any(|im| im.layer != crate::ImageLayer::Picture)
+        || !(1.0..=1584.0).contains(&page.height)
+        || !(1.0..=1584.0).contains(&page.width)
+        || page.blocks.iter().any(|b| b.rotation.abs() > 0.1 || b.text.contains(['\n', '\r']) || b.rect.iter().any(|n| !n.is_finite()))
+    {
+        return None;
+    }
+    let mut sorted: Vec<_> = page.blocks.iter().collect();
+    sorted.sort_by(|a, b| b.rect[3].total_cmp(&a.rect[3]));
+    let mut s = String::new();
+    let mut end = 1.; // the 1pt anchor paragraph
+    let twips = |pt: f64| (pt * 20.).round().clamp(0., 31680.) as u32;
+    let mut rest = &mut sorted[..];
+    while let Some(&first) = rest.first() {
+        let top = first.rect[3];
+        let tolerance = (first.size * 0.22).clamp(0.5, 3.);
+        let n = rest.iter().take_while(|b| top - b.rect[3] <= tolerance).count();
+        let (row, tail) = rest.split_at_mut(n.max(1));
+        rest = tail;
+        row.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+        let left = row.first()?.rect[0];
+        let y = page.height - top;
+        let h = row.iter().map(|b| (top - b.rect[1]).max(b.size * 1.1)).fold(1., f64::max);
+        if y < end - 1. || left < 0. || left >= page.width || row.len() > 64 || row.windows(2).any(|b| b[1].rect[0] < b[0].rect[2] - 0.5) {
+            return None;
+        }
+        let before = (y - end).max(0.);
+        end += before + h;
+        if end > page.height - 2. {
+            return None;
+        }
+        s.push_str("<w:p><w:pPr>");
+        if row.len() > 1 {
+            s.push_str("<w:tabs>");
+            for b in row.iter().skip(1) {
+                s.push_str(&format!(r#"<w:tab w:val="left" w:pos="{}"/>"#, twips(b.rect[0])));
+            }
+            s.push_str("</w:tabs>");
+        }
+        s.push_str(&format!(
+            r#"<w:spacing w:before="{}" w:after="0" w:line="{}" w:lineRule="exact"/><w:ind w:left="{}"/></w:pPr>"#,
+            twips(before),
+            twips(h),
+            twips(left)
+        ));
+        for (i, b) in row.iter().enumerate() {
+            if i > 0 {
+                s.push_str("<w:r><w:tab/></w:r>");
+            }
+            s.push_str(&run_xml(&b.text, b.size, b.bold, b.italic, b.color));
+        }
+        s.push_str("</w:p>");
+    }
+    Some(s)
+}
+
+fn positioned_page<'a>(page: &'a Page, flow: Option<&str>, media: &mut Vec<(String, &'a Image)>, shape_id: &mut usize) -> String {
     // One 1 pt paragraph anchors the whole page. Shapes never reserve body space, so even a
     // page-sized watermark cannot push the invoice footer onto another page.
     let mut s = String::from("<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/></w:pPr>");
     let body = body_size(std::slice::from_ref(page)).max(1.0);
-    for b in &page.blocks {
+    for b in page.blocks.iter().filter(|_| flow.is_none()) {
         *shape_id = shape_id.saturating_add(1);
-        let rotation = layout_number(-b.rotation).rem_euclid(360.0);
-        let (sin, cos) = rotation.to_radians().sin_cos();
-        let (bw, bh) = (layout_number(b.rect[2] - b.rect[0]).max(1.0), layout_number(b.rect[3] - b.rect[1]).max(1.0));
-        let h = if b.rotation.abs() > 0.1 { layout_number(b.size).max(1.0) } else { bh };
-        // Recover the unrotated width from the axis-aligned box. Use the larger axis so
-        // quarter turns and 45-degree watermarks do not divide by (nearly) zero.
-        let w = if b.rotation.abs() <= 0.1 {
-            bw
-        } else if cos.abs() >= sin.abs() {
-            (bw - h * sin.abs()) / cos.abs()
-        } else {
-            (bh - h * cos.abs()) / sin.abs()
-        };
-        let w = layout_number(w).max(1.0);
-        let (x, y) = (layout_number(b.rect[0] + (bw - w) / 2.0), layout_number(page.height - b.rect[3] + (bh - h) / 2.0));
+        let (x, y, w, h, rotation) = b.placement(page.height, 1584.);
+        // Allow for metric differences when Word has to substitute a PDF font.
+        let w = if rotation.abs() < 0.1 { layout_number(w * 1.12 + 3.0) } else { w };
         let z = if b.size >= 2.0 * body { -2 } else { 1 };
         let style = format!(
             "position:absolute;margin-left:{x:.3}pt;margin-top:{y:.3}pt;width:{w:.3}pt;height:{h:.3}pt;rotation:{rotation:.3};z-index:{z};mso-position-horizontal-relative:page;mso-position-vertical-relative:page"
@@ -185,10 +256,11 @@ fn positioned_page<'a>(page: &'a Page, media: &mut Vec<(String, &'a Image)>, sha
         let rotation = layout_number(-im.rotation).rem_euclid(360.0);
         let name = format!("image{n}.{}", im.ext);
         let pic = picture_xml(n, &name, (emu(w), emu(h)), Some(rotation));
+        let behind = u8::from(im.layer != crate::ImageLayer::Over);
         // A DrawingML anchor, the way Word itself stores a picture placed behind text: a VML
         // rectangle with an image does not show the picture.
         s.push_str(&format!(
-            "<w:r><w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"{}\" behindDoc=\"1\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\">\
+            "<w:r><w:drawing><wp:anchor distT=\"0\" distB=\"0\" distL=\"0\" distR=\"0\" simplePos=\"0\" relativeHeight=\"{}\" behindDoc=\"{behind}\" locked=\"0\" layoutInCell=\"1\" allowOverlap=\"1\">\
 <wp:simplePos x=\"0\" y=\"0\"/><wp:positionH relativeFrom=\"page\"><wp:posOffset>{}</wp:posOffset></wp:positionH><wp:positionV relativeFrom=\"page\"><wp:posOffset>{}</wp:posOffset></wp:positionV>\
 <wp:extent cx=\"{}\" cy=\"{}\"/><wp:effectExtent l=\"0\" t=\"0\" r=\"0\" b=\"0\"/><wp:wrapNone/>",
             n.saturating_add(1),
@@ -202,6 +274,9 @@ fn positioned_page<'a>(page: &'a Page, media: &mut Vec<(String, &'a Image)>, sha
         media.push((name, im));
     }
     s.push_str("</w:p>");
+    if let Some(text) = flow {
+        s.push_str(text);
+    }
     s
 }
 
@@ -210,9 +285,9 @@ fn word_page_size(page: &Page) -> (i64, i64) {
     (twips(page.width), twips(page.height))
 }
 
-fn section(page: &Page) -> String {
+fn section(page: &Page, absolute: bool) -> String {
     let (pw, ph) = word_page_size(page);
-    let (mx, my) = ((pw / 8).min(1440), (ph / 8).min(1440));
+    let (mx, my) = if absolute { (0, 0) } else { ((pw / 8).min(1440), (ph / 8).min(1440)) };
     format!(
         "<w:sectPr><w:type w:val=\"nextPage\"/><w:pgSz w:w=\"{pw}\" w:h=\"{ph}\"/><w:pgMar w:top=\"{my}\" w:right=\"{mx}\" w:bottom=\"{my}\" w:left=\"{mx}\" w:header=\"{}\" w:footer=\"{}\" w:gutter=\"0\"/></w:sectPr>",
         my / 2,
@@ -239,8 +314,9 @@ pub fn docx(pages: &[Page], title: &str) -> Vec<u8> {
     for (page_index, page) in pages.iter().enumerate() {
         let (pw, _) = word_page_size(page);
         let text_w = (pw - 2 * (pw / 8).min(1440)) as f64 / 20.0;
+        let flow = marked_body(page);
         if positioned(page) {
-            body.push_str(&positioned_page(page, &mut media, &mut shape_id));
+            body.push_str(&positioned_page(page, flow.as_deref(), &mut media, &mut shape_id));
             after_table = false;
         } else {
             for it in items(std::slice::from_ref(page)) {
@@ -288,13 +364,13 @@ pub fn docx(pages: &[Page], title: &str) -> Vec<u8> {
         if page_index + 1 < pages.len() {
             body.push_str(&format!(
                 "<w:p><w:pPr><w:spacing w:before=\"0\" w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/>{}</w:pPr></w:p>",
-                section(page)
+                section(page, flow.is_some())
             ));
         } else {
             if after_table || page.blocks.is_empty() && page.images.is_empty() {
                 body.push_str("<w:p><w:pPr><w:spacing w:after=\"0\" w:line=\"20\" w:lineRule=\"exact\"/></w:pPr></w:p>");
             }
-            body.push_str(&section(page));
+            body.push_str(&section(page, flow.is_some()));
         }
         after_table = false;
     }

@@ -62,6 +62,7 @@ fn page() -> Page {
             b("Some <body> text & more of it so that eleven points is the body size here.", 620.0, 11.0, false),
         ],
         images: vec![Image {
+            layer: crate::ImageLayer::Picture,
             ext: "png",
             bytes: b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03".as_slice().into(),
             rect: [72.0, 450.0, 272.0, 600.0],
@@ -529,6 +530,46 @@ fn table_spans_do_not_consume_text_they_do_not_emit() {
     }
 }
 
+#[test]
+fn right_aligned_amounts_and_shares_follow_the_left_aligned_headers() {
+    let mut blocks = vec![block("Item", 60., 700., 94., 711.), block("Cost", 160., 700., 193., 711.), block("Share", 260., 700., 295., 711.)];
+    for (name, y, cost, share) in [("A", 680., "1,280.00", "15%"), ("B", 660., "30.80", "7.5%"), ("C", 640., "(60.00)", "3%")] {
+        blocks.extend([
+            block(name, 60., y, 72., y + 11.),
+            block(cost, 250. - 6. * cost.len() as f64, y, 250., y + 11.),
+            block(share, 340. - 6. * share.len() as f64, y, 340., y + 11.),
+        ]);
+    }
+    let page = Page { blocks, ..Page::default() };
+    let (tables, consumed) = page.detected_tables();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].cols, [60., 160., 260.]);
+    assert_eq!(tables[0].rows[2][1].text, "30.80");
+    assert_eq!(tables[0].rows[3][2].text, "3%");
+    assert!(page.remaining_lines(&consumed).is_empty());
+}
+
+#[test]
+fn currency_and_percentage_glyphs_from_fallback_fonts_stay_with_their_numbers() {
+    let mut blocks = vec![block("Item", 60., 700., 94., 711.), block("Cost", 160., 700., 193., 711.), block("Share", 260., 700., 295., 711.)];
+    for (name, y) in [("A", 680.), ("B", 660.)] {
+        blocks.extend([
+            block(name, 60., y, 72., y + 11.),
+            block("360.50", 171., y, 207., y + 10.),
+            block("￥", 160., y + 1., 171., y + 12.),
+            block("7.5", 260., y, 278., y + 11.),
+            block("％", 278., y, 289., y + 11.),
+        ]);
+    }
+    let page = Page { blocks, ..Page::default() };
+    let (tables, consumed) = page.detected_tables();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].cols.len(), 3);
+    assert_eq!(tables[0].rows[1][1].text, "￥360.50");
+    assert_eq!(tables[0].rows[2][2].text, "7.5％");
+    assert!(page.remaining_lines(&consumed).is_empty());
+}
+
 /// #2806: a superscript right after a number ("1" "st") continues its cell; the prize table
 /// around it stays a table.
 #[test]
@@ -603,6 +644,18 @@ fn word_pictures_resolve_to_media_in_the_package() {
         assert!(part(&zip, "[Content_Types].xml").contains("Extension=\"jpg\" ContentType=\"image/jpeg\""));
         assert!(xml.matches("<wp:docPr ").count() == 1 && !xml.contains("<v:imagedata"));
     }
+}
+
+#[test]
+fn repeated_pictures_cannot_silently_displace_a_mark_on_a_later_page() {
+    let mut pages = [page(), page()];
+    pages[0].images = vec![pages[0].images[0].clone(); MAX_MEDIA];
+    pages[1].images[0].layer = ImageLayer::Over;
+    let mut truncated = Vec::new();
+    limit_media(&mut pages, &mut truncated, true);
+    assert_eq!(truncated, [1]);
+    assert_eq!(pages[0].images.len(), MAX_MEDIA);
+    assert!(pages[1].images.is_empty());
 }
 
 #[test]

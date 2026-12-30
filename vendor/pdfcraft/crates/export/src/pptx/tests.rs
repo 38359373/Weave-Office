@@ -39,6 +39,7 @@ fn sample_page() -> Page {
             },
         ],
         images: vec![Image {
+            layer: crate::ImageLayer::Picture,
             ext: "png",
             bytes: b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x02\0\0\0\x03".as_slice().into(),
             rect: [72.0, 150.0, 300.0, 300.0],
@@ -271,6 +272,7 @@ fn hostile_sizes_do_not_overflow_the_slide_position() {
     }
     let images = (0..40)
         .map(|k| Image {
+            layer: crate::ImageLayer::Picture,
             ext: "png",
             bytes: [0; 4].as_slice().into(),
             rect: [0.0, -1e300, 1e-300, 1e300 - k as f64],

@@ -109,6 +109,43 @@ fn pptx_table(shape_id: usize, t: &Table, x: i64, y: i64, content_w: i64) -> (St
     (frame, table_h)
 }
 
+/// A mark is meaningful at its original page coordinates. For a signed or
+/// rotated page, use positioned text boxes instead of relocating the largest
+/// text (which may be a watermark) into the slide title.
+struct Fit {
+    scale: f64,
+    x: f64,
+    y: f64,
+}
+impl Fit {
+    fn new(page: &Page, sw: i64, sh: i64) -> Self {
+        let (w, h) = (page.width.max(1.), page.height.max(1.));
+        let (sx, sy) = (sw as f64 / 12700., sh as f64 / 12700.);
+        let scale = (sx / w).min(sy / h);
+        Self { scale, x: (sx - scale * w) / 2., y: (sy - scale * h) / 2. }
+    }
+    fn rect(&self, x: f64, y: f64, w: f64, h: f64) -> (i64, i64, i64, i64) {
+        (
+            height_emu(self.x + x * self.scale),
+            height_emu(self.y + y * self.scale),
+            height_emu(w * self.scale).max(1),
+            height_emu(h * self.scale).max(1),
+        )
+    }
+    fn text(&self, page: &Page, id: &mut usize, shapes: &mut String) {
+        for b in &page.blocks {
+            let (x, y, w, h, rotation) = b.placement(page.height, 100000.);
+            let (x, y, cx, cy) = self.rect(x, y, w, h);
+            let rot = (rotation * 60000.).round() as i64;
+            let run = run_drawingml(&b.text, b.size * self.scale, b.bold, b.italic, b.color);
+            shapes.push_str(&format!(r#"<p:sp><p:nvSpPr><p:cNvPr id="{id}" name="Text {id}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>
+<p:spPr><a:xfrm rot="{rot}"><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>
+<p:txBody><a:bodyPr wrap="none" lIns="0" rIns="0" tIns="0" bIns="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="l"/>{run}</a:p></p:txBody></p:sp>"#));
+            *id = id.saturating_add(1);
+        }
+    }
+}
+
 /// A PowerPoint presentation (.pptx, Office Open XML PresentationML): each page becomes a slide,
 /// with the largest text as the title, remaining paragraphs as body text, and images between them.
 ///
@@ -127,7 +164,9 @@ pub fn pptx(pages: &[Page], title: &str) -> Vec<u8> {
     let mut slides: Vec<(String, String)> = Vec::new(); // (slide_xml, slide_rels)
 
     for p in pages {
-        let (tables, consumed) = crate::tables(&p.blocks);
+        let placed = p.images.iter().any(|im| im.layer != crate::ImageLayer::Picture) || p.blocks.iter().any(|b| b.rotation.abs() > 0.1);
+        let fit = Fit::new(p, sw, sh);
+        let (tables, consumed) = if placed { (Vec::new(), vec![true; p.blocks.len()]) } else { crate::tables(&p.blocks) };
         let title_idx = p
             .blocks
             .iter()
@@ -149,7 +188,9 @@ pub fn pptx(pages: &[Page], title: &str) -> Vec<u8> {
         for im in &p.images {
             items.push((im.rect[3], im.rect[0], SlideBodyItem::Img(im)));
         }
-        items.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1)));
+        if !placed {
+            items.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.total_cmp(&b.1)));
+        }
 
         let mut current_y = my;
         let mut shapes = String::new();
@@ -168,6 +209,7 @@ pub fn pptx(pages: &[Page], title: &str) -> Vec<u8> {
             current_y = current_y.saturating_add(title_h).saturating_add(height_emu(18.0));
         }
 
+        let mut needs_text = placed;
         let mut i = 0;
         while let Some((_, _, item)) = items.get(i) {
             match item {
@@ -196,6 +238,14 @@ pub fn pptx(pages: &[Page], title: &str) -> Vec<u8> {
                     current_y = current_y.saturating_add(box_h).saturating_add(height_emu(12.0));
                 }
                 SlideBodyItem::Img(im) => {
+                    if !crate::as_docx::room_for(&global_media, im) {
+                        i += 1;
+                        continue;
+                    }
+                    if im.layer == crate::ImageLayer::Over && needs_text {
+                        fit.text(p, &mut shape_id, &mut shapes);
+                        needs_text = false;
+                    }
                     let global_img_idx = global_media.len() + 1;
                     let img_name = format!("image{global_img_idx}.{}", im.ext);
                     global_media.push((img_name, *im));
@@ -208,12 +258,19 @@ pub fn pptx(pages: &[Page], title: &str) -> Vec<u8> {
                     let cx = height_emu(w * k).min(content_w);
                     let cy = height_emu(h * k);
                     let x = mx + (content_w - cx) / 2;
-                    let y = current_y;
+                    let (x, y, cx, cy, angle) = if placed {
+                        let [w, h] = im.size;
+                        let (x, y, cx, cy) = fit.rect((im.rect[0] + im.rect[2] - w) / 2., p.height - (im.rect[1] + im.rect[3] + h) / 2., w, h);
+                        (x, y, cx, cy, (-im.rotation).rem_euclid(360.))
+                    } else {
+                        (x, current_y, cx, cy, 0.)
+                    };
+                    let transform = if angle > 0. { format!(" rot=\"{}\"", (angle * 60000.).round() as i64) } else { String::new() };
 
                     shapes.push_str(&format!(
                         "<p:pic><p:nvPicPr><p:cNvPr id=\"{shape_id}\" name=\"Picture {shape_id}\"/><p:cNvPicPr><a:picLocks noChangeAspect=\"1\"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>\
 <p:blipFill><a:blip r:embed=\"{r_id}\"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>\
-<p:spPr><a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
+<p:spPr><a:xfrm{transform}><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{cx}\" cy=\"{cy}\"/></a:xfrm><a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom></p:spPr></p:pic>"
                     ));
                     shape_id += 1;
                     current_y = current_y.saturating_add(cy).saturating_add(height_emu(12.0));
@@ -229,6 +286,9 @@ pub fn pptx(pages: &[Page], title: &str) -> Vec<u8> {
             }
         }
 
+        if needs_text {
+            fit.text(p, &mut shape_id, &mut shapes);
+        }
         let slide_xml = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <p:sld xmlns:p=\"http://schemas.openxmlformats.org/presentationml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" \

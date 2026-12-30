@@ -234,7 +234,22 @@ fn starts_list_item(row: &[usize], lines: &[TextLine]) -> bool {
     row.iter().filter_map(|i| lines.get(*i)).map(|l| l.text.trim_start()).find(|t| !t.is_empty()).is_some_and(opens_with_marker)
 }
 
+// A right-aligned number and a left-aligned note in the next cell may
+// be only one space apart. When reading for export, respect an actual
+// text-object boundary at a column start shared by several rows.
+fn column_starts(lines: &[TextLine]) -> HashMap<i64, (f64, f64)> {
+    let mut starts = HashMap::new();
+    for line in lines {
+        let [x, _, _, y] = line.frame_rect();
+        let (low, high) = starts.entry(x.round() as i64).or_insert((y, y));
+        *low = low.min(y);
+        *high = high.max(y);
+    }
+    starts
+}
+
 fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
+    let starts = if mixed { HashMap::new() } else { column_starts(lines) };
     let mut rows: Vec<Vec<usize>> = Vec::new();
     for (i, line) in lines.iter().enumerate() {
         let joins = rows.last().and_then(|r| r.last()).and_then(|i| lines.get(*i)).is_some_and(|prev| {
@@ -242,7 +257,14 @@ fn group_layout(lines: &[TextLine], mixed: bool) -> Vec<TextBlock> {
             // OCR words (invisible text over a scan) join only across a word space: a wider gap
             // is a table cell or a tab stop, which a rewrite would close up.
             let scanned = !mixed || (invisible(prev) == invisible(line) && (!invisible(line) || gap < prev.size.max(line.size) * 0.6));
+            let next_cell = !mixed
+                && prev.origin.bt_op != line.origin.bt_op
+                && gap > prev.size * 0.12
+                && starts.get(&(line.frame_rect()[0].round() as i64)).is_some_and(|(lo, hi)| hi - lo > line.size)
+                && prev.text.bytes().any(|b| b.is_ascii_digit())
+                && prev.text.trim().chars().all(|c| c.is_ascii_digit() || ".,-+()¥￥$€£%％".contains(c));
             scanned
+                && !next_cell
                 && (mixed || same_style(prev, line))
                 && same_plane(prev, line)
                 // A superscript or subscript run (a footnote marker, say) sits on the same visual
