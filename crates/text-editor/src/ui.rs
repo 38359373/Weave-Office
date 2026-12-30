@@ -1678,11 +1678,35 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                         let center =
                             pos2((start.left() + end.left()) / 2.0, start.center().y + 0.5);
                         let check = Rect::from_center_size(center, Vec2::splat(side_len));
+                        // Own the drag as well as the click. Otherwise the text
+                        // editor underneath starts a selection on press, reveals
+                        // the Markdown marker and removes the target on release.
                         let response = ui.interact(
                             check.expand(3.0),
                             app.id.with(("task", marker.start)),
-                            Sense::click(),
+                            if reading {
+                                Sense::hover()
+                            } else {
+                                Sense::click_and_drag()
+                            },
                         );
+                        response.widget_info(|| {
+                            let label = app
+                                .text
+                                .get(marker.end..)
+                                .and_then(|s| s.lines().next())
+                                .unwrap_or_default()
+                                .trim();
+                            egui::WidgetInfo::selected(
+                                egui::Role::CheckBox,
+                                !reading,
+                                *checked,
+                                label,
+                            )
+                        });
+                        if !reading && response.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
                         if response.clicked() && !reading {
                             clicked_task = Some(marker.start);
                         }
@@ -1819,7 +1843,6 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
         if let Some(mut toggle) = edit::toggle_task(&app.text, marker) {
             toggle.selection = selection;
             app.apply(toggle);
-            app.focus_text = false;
         }
     }
     if let Some(link) = clicked_link {
