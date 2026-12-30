@@ -16,6 +16,8 @@ pub struct Tab {
     pub label: String,
     /// Shown only for the current selection (a table, a picture): drawn in the accent color.
     pub contextual: bool,
+    /// Opens a picker anchored to this button instead of switching the ribbon.
+    pub dropdown: bool,
 }
 
 impl Tab {
@@ -24,7 +26,13 @@ impl Tab {
             id: id.into(),
             label: label.into(),
             contextual: false,
+            dropdown: false,
         }
+    }
+
+    pub fn dropdown(mut self, dropdown: bool) -> Self {
+        self.dropdown = dropdown;
+        self
     }
 
     pub fn contextual(mut self, contextual: bool) -> Self {
@@ -156,7 +164,11 @@ pub fn strip(ui: &mut Ui, tabs: &Tabs) -> Response {
                 .x
         })
         .collect();
-    let widths: Vec<f32> = text_widths.iter().map(|w| w + TAB_PADDING).collect();
+    let widths: Vec<f32> = text_widths
+        .iter()
+        .zip(&tabs.tabs)
+        .map(|(w, t)| w + TAB_PADDING + if t.dropdown { 12.0 } else { 0.0 })
+        .collect();
     let shown = fit(&widths, ui.available_width(), active);
 
     let mut response = Response::default();
@@ -183,13 +195,21 @@ pub fn strip(ui: &mut Ui, tabs: &Tabs) -> Response {
         } else {
             regular.clone()
         };
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            &tab.label,
-            font,
-            color,
-        );
+        let mut center = rect.center();
+        if tab.dropdown {
+            center.x -= 6.0;
+            let arrow = pos2(center.x + text_widths[i] / 2.0 + 8.0, center.y);
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    arrow + vec2(-3.0, -1.5),
+                    arrow + vec2(0.0, 1.5),
+                    arrow + vec2(3.0, -1.5),
+                ],
+                egui::Stroke::new(1.25, color),
+            ));
+        }
+        ui.painter()
+            .text(center, Align2::CENTER_CENTER, &tab.label, font, color);
         if is_active {
             let line = Rect::from_center_size(
                 pos2(rect.center().x, rect.bottom() - 2.5),

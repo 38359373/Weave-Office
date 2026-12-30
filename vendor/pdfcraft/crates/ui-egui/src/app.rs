@@ -79,7 +79,12 @@ impl PdfCraftApp {
             left: LeftPanel::AllTools,
             hosted: false,
             host_tabs: false,
+            host_picker: None,
+            host_picker_anchor: None,
+            stamp_remove: None,
+            placement_signature: None,
             host_header_prefix: None,
+            host_watermark_dialog: None,
             host_commands: Vec::new(),
             host_export_writer: std::sync::Arc::new(|path, bytes| {
                 crate::editing::write_atomically(&path.to_string_lossy(), bytes).map_err(|error| error.to_string())
@@ -229,6 +234,8 @@ impl PdfCraftApp {
             image_import: None,
             custom_stamps: Vec::new(),
             stamp_draft: Default::default(),
+            stamp_previews: Default::default(),
+            one_time_stamp: None,
             optimize_draft: OptimizeDraft::default(),
             optimize_run: None,
             progress_notice: None,
@@ -278,6 +285,9 @@ impl PdfCraftApp {
             export_draft: Default::default(),
             export_status: None,
             signature: None,
+            other_signatures: Vec::new(),
+            other_previews: Vec::new(),
+            signature_remove: None,
             initials: None,
             signature_draft: Default::default(),
             signature_preview: None,
@@ -340,6 +350,19 @@ impl PdfCraftApp {
             || self.updates.open
     }
 
+    fn finish_deferred_commands(&mut self, deferred: Vec<(&'static str, Option<DocId>)>) {
+        // A field that refused its value this frame keeps the shortcut from saving or printing
+        // behind the user's back; so does a save prompt opened since.
+        if self.process_pending_edits() && self.close_request.is_none() {
+            for (id, doc) in deferred {
+                // Only in the document the shortcut was pressed in.
+                if self.active_ids().map(|(_, active)| active) == doc {
+                    self.execute(id);
+                }
+            }
+        }
+    }
+
     /// Show `msg` in the toast now, in place of whatever it showed. Script messages still waiting
     /// show after it.
     pub fn notify(&mut self, msg: impl Into<String>) {
@@ -347,6 +370,15 @@ impl PdfCraftApp {
         self.script_messages_dropped = self.script_messages_dropped.saturating_add(std::mem::take(&mut self.toast_dropped));
         self.toast = Some((msg.into(), 0.0));
         self.toast_script = None;
+    }
+
+    /// Do not clear a newer error or save notification along with the placement hint.
+    pub(crate) fn clear_placement_hint(&mut self) {
+        if self.toast.as_ref().is_some_and(|(text, _)| {
+            text == tl!("Click on the page to place the signature. Esc cancels.") || text == tl!("Click on the page to place the stamp. Esc cancels.")
+        }) {
+            self.toast = None;
+        }
     }
 
     /// Notify with a static message in the UI language.
@@ -555,16 +587,7 @@ impl eframe::App for PdfCraftApp {
                 view.auto_scroll.cancel();
             }
         }
-        // A field that refused its value this frame keeps the shortcut from saving or printing
-        // behind the user's back; so does a save prompt opened since.
-        if self.process_pending_edits() && self.close_request.is_none() {
-            for (id, doc) in deferred {
-                // Only in the document the shortcut was pressed in.
-                if self.active_ids().map(|(_, active)| active) == doc {
-                    self.execute(id);
-                }
-            }
-        }
+        self.finish_deferred_commands(deferred);
         self.poll_export();
         self.auto_ocr_scanned_page();
         self.poll_ocr();

@@ -33,6 +33,7 @@ mod fallback;
 mod interp;
 mod lines;
 mod rewrite;
+pub(crate) mod watermark;
 
 use blocks::paragraph_separator;
 #[cfg(test)]

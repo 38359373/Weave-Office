@@ -57,6 +57,12 @@ fn select_after_edit(
         {
             view.comments.selected = None;
         }
+        Edit::AddCustomStamp { page, .. } => {
+            // A custom stamp is also an annotation. Make it draggable straight away.
+            let newest = info.annotations.iter().filter(|x| x.page == page && !x.is_reply() && x.subtype == "Stamp").map(|x| x.index).max();
+            view.comments.selected = newest.map(|index| (page, index));
+            view.comments.reveal = true;
+        }
         Edit::AddAnnotation(a) => {
             // Select the new comment (appended last among the page's comments).
             let newest = info.annotations.iter().filter(|x| x.page == a.page && !x.is_reply()).map(|x| x.index).max();
@@ -650,6 +656,8 @@ impl PdfCraftApp {
                 view.comments.selected = newest.map(|index| (page, index));
                 view.comments.reveal = true;
                 self.quick_tool = crate::QuickTool::Select;
+                self.placement_signature = None;
+                self.clear_placement_hint();
             }
             return true;
         }

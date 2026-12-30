@@ -175,6 +175,16 @@ impl Document {
         })?
     }
 
+    /// TXT reads the same body as table and paragraph extraction. The displayed, printed
+    /// and saved PDF still contains the original artwork.
+    pub fn text_export_source(&self) -> Result<crate::export::ExportSource, String> {
+        let mut source = self.export_source();
+        if let Some(body) = self.without_marks(crate::MarkKind::Watermark)? {
+            source.bytes = body.bytes;
+        }
+        Ok(source)
+    }
+
     /// An added item alone, on a transparent page: what follows the pointer while it is dragged,
     /// so the page under its first place doesn't come along. Read-only, like
     /// [`Self::added_content_preview`].

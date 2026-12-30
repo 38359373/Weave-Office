@@ -151,7 +151,19 @@ impl SignaturePhoto {
             SignatureImageError::Format => ScanError::Format,
             e => ScanError::Signature(e),
         })?;
-        Ok(Self { rgb: Arc::new(image.into_rgb8()) })
+        // A dropped PNG can already have a transparent background. Dropping alpha would
+        // interpret its hidden RGB (often black) as ink, including around antialiased edges.
+        let rgb = if image.color().has_alpha() {
+            let rgba = image.into_rgba8();
+            RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+                let [r, g, b, a] = rgba.get_pixel(x, y).0;
+                let a = u32::from(a);
+                image::Rgb([r, g, b].map(|c| ((u32::from(c) * a + 255 * (255 - a) + 127) / 255) as u8))
+            })
+        } else {
+            image.into_rgb8()
+        };
+        Ok(Self { rgb: Arc::new(rgb) })
     }
 
     /// Width and height in pixels.

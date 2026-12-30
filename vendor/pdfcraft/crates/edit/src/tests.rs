@@ -404,6 +404,22 @@ fn watermarks_rotate_fade_and_can_go_behind() {
 }
 
 #[test]
+fn tiled_watermarks_replace_and_remove_as_one_mark() {
+    let mut doc = fixture();
+    let original = streams(&doc, 0);
+    let wm = Watermark { text: "INTERNAL".into(), tiled: true, ..Watermark::default() };
+    add_watermark(&mut doc, &[0], &wm, false).unwrap();
+    let text = streams(&doc, 0).join("\n");
+    assert_eq!(text.matches("(INTERNAL) Tj").count(), 12);
+    assert!(text.contains("q 1 0 0 1 400 600 cm"));
+    let single = Watermark { tiled: false, ..wm };
+    add_watermark(&mut doc, &[0], &single, true).unwrap();
+    assert_eq!(streams(&doc, 0).join("\n").matches("(INTERNAL) Tj").count(), 1);
+    assert_eq!(remove_marks(&mut doc, &[0], MarkKind::Watermark).unwrap(), 1);
+    assert_eq!(streams(&doc, 0), original);
+}
+
+#[test]
 fn a_second_background_is_drawn_over_the_first() {
     // #3591: the new background went in front of the old one in /Contents, so the old colour
     // was painted over it and stayed.
@@ -4410,8 +4426,8 @@ fn page_text_the_standard_fonts_cant_draw_is_refused() {
         ..HeaderFooter::default()
     };
     assert!(add_header_footer(&mut doc, &[0, 1], &hf, true, &cx()).unwrap_err().to_string().contains("U+0395"));
-    let wm = Watermark { text: "机密".into(), ..Watermark::default() };
-    assert!(add_watermark(&mut doc, &[0], &wm, true).unwrap_err().to_string().contains("U+673A"));
+    let wm = Watermark { text: "🦀".into(), ..Watermark::default() };
+    assert!(add_watermark(&mut doc, &[0], &wm, true).unwrap_err().to_string().contains("U+1F980"));
     let after: Vec<Vec<String>> = (0..3).map(|p| streams(&reopen(&doc), p)).collect();
     assert_eq!(before, after, "a refused edit changes nothing");
     // Western European text, including what only WinAnsi (not Latin-1) has, still works.

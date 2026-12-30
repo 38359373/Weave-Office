@@ -1,6 +1,8 @@
 //! Compare files: the text differences between two open documents, a report, and the
 //! differences marked as comments in the newer one.
 
+mod marks;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -170,6 +172,8 @@ impl OfficeFormat {
 /// A Word, PowerPoint, HTML, RTF or Markdown export ([`crate::Document::export_office_checked`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OfficeExport {
+    /// True when a text-only format has actual document text to write.
+    pub has_text: bool,
     /// The exported file.
     pub bytes: Vec<u8>,
     /// Pages (0-based) that draw forms nested deeper than [`MAX_FORM_DEPTH`] or more of them
@@ -193,13 +197,16 @@ impl crate::Document {
     /// [`Self::export_pages`], and the pages whose forms were left partly unread or whose
     /// pictures went past `image_budget` bytes ([`OfficeExport::truncated_pages`]). Without
     /// `images` no picture is prepared.
-    pub(crate) fn export_pages_checked(&self, images: bool, image_budget: usize) -> (Vec<pdfcraft_export::Page>, Vec<usize>) {
-        let Some(cos) = self.editor.as_ref().map(|e| &e.cos) else { return (Vec::new(), Vec::new()) };
+    pub fn export_pages_checked(&self, images: bool, image_budget: usize) -> (Vec<pdfcraft_export::Page>, Vec<usize>) {
+        let Some(source) = self.editor.as_ref().map(|e| &e.cos) else { return (Vec::new(), Vec::new()) };
+        // A tiled watermark is artwork, never twelve extra spreadsheet cells or paragraphs.
+        let layers = marks::Layers::collect(self, source, images);
+        let cos = layers.body.as_ref().unwrap_or(source);
         let mut truncated = Vec::new();
         // Each image object is encoded once and shared by every place that draws it.
         let mut encoded: HashMap<ObjRef, PreparedImage> = HashMap::new();
         let mut image_bytes = image_budget;
-        let pages = self
+        let mut pages: Vec<_> = self
             .info
             .pages
             .iter()
@@ -215,7 +222,8 @@ impl crate::Document {
                 let crop_width = f64::from(info.crop[2] - info.crop[0]);
                 let display_width = f64::from(if info.rotation % 180 == 0 { info.width } else { info.height });
                 let unit = if crop_width > 0.0 && crop_width.is_finite() && display_width.is_finite() { display_width / crop_width } else { 1.0 };
-                let reading = pdfcraft_edit::reading_blocks_checked(cos, i).unwrap_or_default();
+                let reading = pdfcraft_edit::reading_blocks_checked(cos, i)
+                    .unwrap_or_else(|_| pdfcraft_edit::ReadingBlocks { truncated: true, ..Default::default() });
                 let forms_unread = reading.truncated;
                 let blocks = reading
                     .blocks
@@ -251,6 +259,7 @@ impl crate::Document {
                         over_budget |= matches!(prepared, Err(true));
                         let (ext, bytes) = prepared.clone().ok()?;
                         Some(pdfcraft_export::Image {
+                            layer: pdfcraft_export::ImageLayer::Picture,
                             ext,
                             bytes,
                             rect: visible_rect(im.rect),
@@ -267,6 +276,7 @@ impl crate::Document {
                 pdfcraft_export::Page { width: info.width as f64, height: info.height as f64, blocks, images, background }
             })
             .collect();
+        layers.include(self, source, &mut pages, &mut image_bytes, &mut truncated);
         (pages, truncated)
     }
 
@@ -279,8 +289,13 @@ impl crate::Document {
     /// ([`OfficeExport::truncated_pages`]).
     pub fn export_office_checked(&self, format: OfficeFormat) -> OfficeExport {
         // RTF and Markdown leave pictures out.
-        let (pages, truncated_pages) =
+        let (mut pages, mut truncated_pages) =
             self.export_pages_checked(!matches!(format, OfficeFormat::Rtf | OfficeFormat::Markdown), MAX_EXPORT_IMAGE_BYTES);
+        // A shared PDF image is stored once in memory but once per occurrence in
+        // these writers. Account for every copy before a later stamp can be dropped.
+        if matches!(format, OfficeFormat::Docx | OfficeFormat::Pptx | OfficeFormat::Html) {
+            pdfcraft_export::limit_media(&mut pages, &mut truncated_pages, format != OfficeFormat::Html);
+        }
         let title = self.info.title.clone().unwrap_or_else(|| self.name.trim_end_matches(".pdf").to_string());
         let bytes = match format {
             OfficeFormat::Docx => pdfcraft_export::docx(&pages, &title),
@@ -289,6 +304,7 @@ impl crate::Document {
             OfficeFormat::Rtf => pdfcraft_export::rtf(&pages).into_bytes(),
             OfficeFormat::Markdown => pdfcraft_export::markdown(&pages).into_bytes(),
         };
-        OfficeExport { bytes, truncated_pages }
+        let has_text = pages.iter().any(|page| page.blocks.iter().any(|block| !block.text.trim().is_empty()));
+        OfficeExport { bytes, truncated_pages, has_text }
     }
 }

@@ -121,7 +121,7 @@ pub fn add_header_footer(doc: &mut Document, pages: &[usize], hf: &HeaderFooter,
     Ok(())
 }
 
-/// Add a text watermark to `pages`.
+/// Add a text or picture watermark to `pages`.
 pub fn add_watermark(doc: &mut Document, pages: &[usize], wm: &Watermark, replace: bool) -> Result<(), EditError> {
     let all = page_list(doc);
     check(pages, all.len())?;
@@ -129,8 +129,8 @@ pub fn add_watermark(doc: &mut Document, pages: &[usize], wm: &Watermark, replac
     if text.is_empty() && wm.source.is_none() {
         return Err(EditError::Invalid("type the watermark text first".into()));
     }
-    if let Some(c) = wm.first_undrawable() {
-        return Err(undrawable(c));
+    if wm.source.is_none() && text.chars().take(4097).count() > 4096 {
+        return Err(EditError::Invalid("a watermark is limited to 4096 characters".into()));
     }
     if !(wm.opacity.is_finite()
         && wm.rotation.is_finite()
@@ -145,56 +145,90 @@ pub fn add_watermark(doc: &mut Document, pages: &[usize], wm: &Watermark, replac
             check_on_top(doc, &all[i])?;
         }
     }
+    let embedded = if wm.source.is_none() { crate::text::watermark::WatermarkText::new(doc, text, pages, &all)? } else { None };
     if replace {
         remove_marks(doc, pages, MarkKind::Watermark)?;
     }
     let opacity = wm.opacity.clamp(0.0, 1.0);
     let lines: Vec<&str> = text.lines().collect();
     for &i in pages {
-        let page = page_list(doc)[i].clone();
-        let (w, h) = page.display_size(doc);
+        let page = &all[i];
+        let (width, height) = page.display_size(doc);
+        let (columns, rows) = if !wm.tiled {
+            (1, 1)
+        } else if width > height {
+            (4, 3)
+        } else {
+            (3, 4)
+        };
+        let (w, h) = (width / f64::from(columns), height / f64::from(rows));
+        let mut content = Vec::new();
         if let Some(src) = &wm.source {
-            let mut content = begin(MarkKind::Watermark, "Watermark", page.view_matrix(doc));
-            content.push_str(&format!("/PCGS{} gs\n", (opacity * 100.0).round() as i64));
-            content.push_str(&picture(src, (w, h), wm.scale, wm.rotation, wm.offset));
-            content.push_str(END);
-            add_resources(doc, &page, Some(opacity), None)?;
-            add_picture_resource(doc, &page_list(doc)[i].clone(), src)?;
-            let page = &page_list(doc)[i];
-            place(doc, page, MarkKind::Watermark, content.into_bytes(), wm.behind)?;
-            continue;
+            content.extend(format!("/PCGS{} gs\n", (opacity * 100.0).round() as i64).bytes());
+            content.extend(picture(src, (w, h), wm.scale, wm.rotation, wm.offset).bytes());
+            add_resources(doc, page, Some(opacity), None)?;
+            add_picture_resource(doc, page, src)?;
+        } else {
+            let widest = embedded.as_ref().map_or_else(|| lines.iter().map(|l| helvetica_width(l, 1.0)).fold(0.0, f64::max), |e| e.widest).max(0.01);
+            let (s, c) = wm.rotation.to_radians().sin_cos();
+            let size = if wm.font_size > 0.0 {
+                wm.font_size
+            } else if wm.tiled {
+                // Fit the rotated bounding box of all lines, leaving a gutter between copies.
+                let height = lines.len() as f64 * 1.15;
+                let fit_x = w / (c.abs() * widest + s.abs() * height);
+                let fit_y = h / (s.abs() * widest + c.abs() * height);
+                (fit_x.min(fit_y) * 0.73).clamp(0.1, 300.0)
+            } else {
+                ((w * w + h * h).sqrt() * 0.5 / widest).clamp(6.0, 300.0)
+            };
+            let (cx, cy) = (w / 2.0 + wm.offset[0], h / 2.0 + wm.offset[1]);
+            content.extend(
+                format!(
+                    "/PCGS{} gs\n{} {} {} {} {} {} cm\nBT\n{}\n",
+                    (opacity * 100.0).round() as i64,
+                    n(c),
+                    n(s),
+                    n(-s),
+                    n(c),
+                    n(cx),
+                    n(cy),
+                    rgb(wm.color)
+                )
+                .bytes(),
+            );
+            if let Some(subset) = &embedded {
+                subset.draw(&mut content, size);
+                crate::place::add_page_fonts(doc, page, Some(opacity), &[], Some(&subset.fonts))?;
+            } else {
+                let name = free_font_name(doc, &page_fonts(doc, page), "PCHelv", "Helvetica");
+                content.extend(format!("/{name} {} Tf\n", n(size)).bytes());
+                let line_h = size * 1.15;
+                let total = line_h * (lines.len() as f64 - 1.0);
+                for (li, line) in lines.iter().enumerate() {
+                    let tw = helvetica_width(line, size);
+                    content.extend(text_op(-tw / 2.0, total / 2.0 - li as f64 * line_h - size * 0.35, line));
+                }
+                add_page_resources(doc, page, Some(opacity), &[(name.into_bytes(), "Helvetica")])?;
+            }
+            content.extend_from_slice(b"ET\n");
         }
-        let widest = lines.iter().map(|l| helvetica_width(l, 1.0)).fold(0.0, f64::max).max(0.01);
-        let size = if wm.font_size > 0.0 { wm.font_size } else { ((w * w + h * h).sqrt() * 0.5 / widest).clamp(6.0, 300.0) };
-        let (s, c) = wm.rotation.to_radians().sin_cos();
-        let (cx, cy) = (w / 2.0 + wm.offset[0], h / 2.0 + wm.offset[1]);
-        let mut content = begin(MarkKind::Watermark, "Watermark", page.view_matrix(doc)).into_bytes();
-        content.extend(
-            format!(
-                "/PCGS{} gs\n{} {} {} {} {} {} cm\nBT\n/PCHelv {} Tf\n{}\n",
-                (opacity * 100.0).round() as i64,
-                n(c),
-                n(s),
-                n(-s),
-                n(c),
-                n(cx),
-                n(cy),
-                n(size),
-                rgb(wm.color)
-            )
-            .bytes(),
-        );
-        let line_h = size * 1.15;
-        let total = line_h * (lines.len() as f64 - 1.0);
-        for (li, line) in lines.iter().enumerate() {
-            let tw = helvetica_width(line, size);
-            content.extend(text_op(-tw / 2.0, total / 2.0 - li as f64 * line_h - size * 0.35, line));
+        // Keep one tagged stream per page so Replace, Remove and Office export treat all
+        // tiles as one mark. Every copy uses the same embedded fonts or image XObject.
+        let mut stream = begin(MarkKind::Watermark, "Watermark", page.view_matrix(doc)).into_bytes();
+        if wm.tiled {
+            for y in 0..rows {
+                for x in 0..columns {
+                    stream.extend(format!("q 1 0 0 1 {} {} cm\n", n(f64::from(x) * w), n(f64::from(y) * h)).bytes());
+                    stream.extend_from_slice(&content);
+                    stream.extend_from_slice(b"Q\n");
+                }
+            }
+        } else {
+            stream.extend_from_slice(&content);
         }
-        content.extend_from_slice(b"ET\n");
-        content.extend_from_slice(END.as_bytes());
-        add_resources(doc, &page, Some(opacity), None)?;
-        let page = &page_list(doc)[i];
-        place(doc, page, MarkKind::Watermark, content, wm.behind)?;
+        stream.extend_from_slice(END.as_bytes());
+        place(doc, page, MarkKind::Watermark, stream, wm.behind)?;
     }
     Ok(())
 }

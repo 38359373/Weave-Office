@@ -19,8 +19,8 @@ impl Pixels {
         Some(Self(vec![0; width.checked_mul(height)?]))
     }
 
-    /// The bytes, for the rasterizer to write into.
-    pub(crate) fn bytes_mut(&mut self) -> &mut [u8] {
+    /// The bytes for rendering and in-place color conversion before encoding.
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
         bytemuck::cast_slice_mut(&mut self.0)
     }
 

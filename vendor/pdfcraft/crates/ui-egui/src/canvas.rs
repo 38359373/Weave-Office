@@ -845,7 +845,7 @@ struct PageEnv<'a> {
     comments_hidden: bool,
     content_h: f32,
     content_w: f32,
-    custom_stamp: &'a Option<crate::stamps_ui::CustomStamp>,
+    custom_stamp: &'a Option<(crate::stamps_ui::CustomStamp, Option<crate::stamps_ui::preview::Preview>)>,
     date_text: &'a Result<String, String>,
     doc: &'a pdfcraft_engine::Document,
     doc_links: &'a Vec<pdfcraft_engine::LinkItem>,
@@ -1197,20 +1197,34 @@ fn page_tool_input(ui: &mut egui::Ui, view: &mut DocView, frame: &mut PageFrame<
             frame.out.stamp_placed = true;
         }
     }
-    if let Some(cs) = custom_stamp.as_ref()
+    if let Some((cs, preview)) = custom_stamp.as_ref()
         && allowed
         && let Some(p) = ptr.within(xf.rect)
     {
-        view.cursor.claim(Layer::ToolArea, egui::CursorIcon::Crosshair);
-        // The tool's own click: nothing drawn over the page here holds the press.
+        let (vx, vy) = xf.screen_to_view(p);
+        let page = &info.pages[i];
+        let rect = if let Some(preview) = preview {
+            let [w, h] = preview.size(cs.width_mm);
+            // Keep the entire stamp on the page, including when the page is turned or
+            // the pointer is close to an edge. Draw and commit the same four coordinates.
+            let k = (xf.pw / w).min(xf.ph / h).clamp(0., 1.);
+            let (w, h) = (w * k * 0.5, h * k * 0.5);
+            let (cx, cy) = (vx.max(w).min(xf.pw - w), vy.max(h).min(xf.ph - h));
+            let a = page.view_to_user(cx - w, cy - h);
+            let b = page.view_to_user(cx + w, cy + h);
+            let rect = [a[0].min(b[0]), a[1].min(b[1]), a[0].max(b[0]), a[1].max(b[1])].map(f64::from);
+            xf.paint_user_image(ui.painter(), preview.texture.id(), page, rect, i64::from(page.rotation), egui::Color32::from_white_alpha(205));
+            view.cursor.claim(Layer::ToolArea, egui::CursorIcon::None);
+            rect
+        } else {
+            view.cursor.claim(Layer::ToolArea, egui::CursorIcon::Crosshair);
+            let [x, y] = page.view_to_user(vx, vy).map(f64::from);
+            [x, y, x, y]
+        };
         if resp.clicked() && view.router.owner(i).is_none() {
-            // Centred on the click at its natural size (the engine sizes it).
-            let (vx, vy) = xf.screen_to_view(p);
-            let u = info.pages[i].view_to_user(vx, vy);
-            let (x, y) = (u[0] as f64, u[1] as f64);
             view.pending_edit = Some(pdfcraft_engine::Edit::AddCustomStamp {
                 page: i,
-                rect: [x, y, x, y],
+                rect,
                 name: cs.name.clone(),
                 file: pdfcraft_engine::MarkFile { name: cs.file.clone(), bytes: cs.data.clone(), page: cs.page },
                 author: author.clone(),
@@ -3002,23 +3016,27 @@ fn refine_goto_point(mut scroll: egui::ScrollArea, view: &mut DocView, geometry:
     scroll
 }
 
-/// Draws the document tab at `index`: its notice bars, then its pages (or the Organize grid) in a
-/// scroll area with this frame's zoom, scrolling, tool input, overlays and render requests.
-pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
-    let t = Tokens::get(ui.ctx());
+fn take_page_scroll(view: &mut DocView, search_open: bool) -> f32 {
     // Keyboard scrolling applies to this frame's page view only, never later.
-    let key_scroll = std::mem::take(&mut app.views[index].key_scroll);
+    let key_scroll = std::mem::take(&mut view.key_scroll);
     if key_scroll != 0.0 {
-        app.views[index].end_find_following();
+        view.end_find_following();
     }
     // The Search panel closed: its search moves to the find bar.
-    let search_open = app.right == Some(crate::RightPanel::Search);
-    if let Some(f) = app.views[index].find.as_mut()
+    if let Some(f) = view.find.as_mut()
         && f.in_panel
         && !search_open
     {
         f.in_panel = false;
     }
+    key_scroll
+}
+
+/// Draws the document tab at `index`: its notice bars, then its pages (or the Organize grid) in a
+/// scroll area with this frame's zoom, scrolling, tool input, overlays and render requests.
+pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
+    let t = Tokens::get(ui.ctx());
+    let key_scroll = take_page_scroll(&mut app.views[index], app.right == Some(crate::RightPanel::Search));
     if close_requested_tab(app, index) {
         return;
     }
@@ -3153,7 +3171,10 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let generation = doc.edit_generation();
     let can_fill = doc.allows_form_filling();
     let can_crop = doc.allows_assembly();
-    let signature = app.signature.clone();
+    if !matches!(app.quick_tool, QuickTool::Fill(crate::fill_sign::FillTool::Signature) | QuickTool::Hand) {
+        app.placement_signature = None;
+    }
+    let signature = app.placement_signature.as_ref().or(app.signature.as_ref()).cloned();
     let initials = app.initials.clone();
     let author = app.comment_prefs.author.clone();
     let today = app.session.today();
@@ -3161,9 +3182,18 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let date_text = crate::date_text_for_pdf(&app.session);
     let by_line = app.session.stamp_by_line(&author);
     let custom_stamp = match app.quick_tool {
+        QuickTool::CustomStamp(usize::MAX) => app.one_time_stamp.clone(),
         QuickTool::CustomStamp(i) => app.custom_stamps.get(i).cloned(),
-        _ => None,
-    };
+        QuickTool::Hand => None,
+        _ => {
+            app.one_time_stamp = None;
+            None
+        }
+    }
+    .map(|stamp| {
+        let preview = app.stamp_previews.get(ui.ctx(), &stamp.file, &stamp.data, stamp.page).ok();
+        (stamp, preview)
+    });
     let mut open_props: Option<(usize, usize)> = None;
     // The table being set up in its window, shown on its own document's page.
     let table_preview = app.field_table_draft.as_mut().filter(|d| d.doc == view.id).and_then(|d| Some(d.preview(info.pages.get(d.page)?, &form)));
@@ -3345,6 +3375,10 @@ pub fn document_area(app: &mut PdfCraftApp, index: usize, ui: &mut egui::Ui) {
     let remote_open = follow_link(app, index, clicked_link);
     if tool == QuickTool::Crop && cropped {
         tool = QuickTool::Select;
+    }
+    if stamp_placed {
+        app.one_time_stamp = None;
+        app.clear_placement_hint();
     }
     let tool = finish_sign_requests(app, index, tool);
     app.quick_tool = tool;

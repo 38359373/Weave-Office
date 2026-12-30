@@ -57,7 +57,16 @@ pub mod control;
 mod menus;
 /// Header & footer / watermark / background dialog types (tests and automation).
 pub mod marks {
-    pub use crate::marks_ui::{MarksDraft, PageRange, Subset};
+    pub use crate::marks_ui::{MarksDraft, PageRange, Subset, edit};
+
+    #[derive(PartialEq, Eq)]
+    pub enum Action {
+        Idle,
+        Browse,
+        Apply,
+        Cancel,
+        Remove,
+    }
 }
 pub use create_ui::Clip;
 pub use link_ui::LinkDraft;
@@ -167,6 +176,10 @@ use tools::content_ui;
 use tools::edit_text_ui;
 pub use tools::field_table_ui;
 pub use tools::fill_sign;
+pub use tools::stamps_ui::{CustomStamp, MAX_STAMP_BYTES, library_mark_source};
+
+/// A host may offer a local library alongside the existing watermark controls.
+pub type HostWatermarkDialog = Box<dyn FnMut(&mut egui::Ui, &mut marks::MarksDraft, &pdfcraft_engine::Document, usize, u64) -> marks::Action>;
 pub use tools::forms_ui;
 use tools::link_ui;
 use tools::measure_ui;
@@ -284,7 +297,14 @@ pub struct PdfCraftApp {
     hosted: bool,
     /// Set when the host draws the tab row.
     host_tabs: bool,
+    /// Anchored pickers keep the page at the same zoom and scroll offset.
+    host_picker: Option<&'static str>,
+    host_picker_anchor: Option<egui::Rect>,
+    stamp_remove: Option<usize>,
+    /// An armed choice is independent of the order of the saved gallery.
+    placement_signature: Option<fill_sign::SavedSig>,
     host_header_prefix: Option<HostHeaderPrefix>,
+    pub host_watermark_dialog: Option<HostWatermarkDialog>,
     host_commands: Vec<(String, serde_json::Value)>,
     host_export_writer: HostExportWriter,
     host_documents: Vec<HostedDocument>,
@@ -570,6 +590,8 @@ pub struct PdfCraftApp {
     /// The custom stamp library, and the stamp being created.
     pub custom_stamps: Vec<stamps_ui::CustomStamp>,
     pub stamp_draft: stamps_ui::StampDraft,
+    pub(crate) stamp_previews: stamps_ui::preview::Cache,
+    pub(crate) one_time_stamp: Option<CustomStamp>,
     /// PDF Optimizer choices.
     pub optimize_draft: OptimizeDraft,
     /// The running optimization (Optimize PDF ▸ Advanced optimization).
@@ -658,6 +680,10 @@ pub struct PdfCraftApp {
     export_status: Option<export_ui::ExportStatus>,
     /// The saved Fill & Sign signature and initials (drawn or typed).
     pub signature: Option<fill_sign::SavedSig>,
+    /// Additional signatures in the desktop host's private library, newest first.
+    pub other_signatures: Vec<fill_sign::SavedSig>,
+    pub(crate) other_previews: Vec<Option<(fill_sign::SavedSig, egui::TextureHandle)>>,
+    pub(crate) signature_remove: Option<usize>,
     pub initials: Option<fill_sign::SavedSig>,
     /// The Create signature / initials dialog, and its typed preview.
     pub signature_draft: fill_sign::SigDraft,

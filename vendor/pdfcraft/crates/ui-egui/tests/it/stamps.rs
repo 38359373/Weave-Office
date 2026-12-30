@@ -65,7 +65,7 @@ fn natural_image_stamps_keep_displayed_bounds_on_rotated_pages() {
             .unwrap();
         h.state_mut().start_custom_stamp("rectangle.png".into(), png);
         h.run_steps(2);
-        h.get_by_label("OK").click();
+        h.get_by_label("Place stamp").click();
         h.run_steps(2);
         let page = h.state().views[0].page_screen_rect(0).unwrap();
         let at = page.min + egui::vec2(page.width() * 0.5, page.height() * 0.6);
@@ -108,7 +108,7 @@ fn creating_placing_and_keeping_custom_stamps() {
     h.get_by_label("Create Custom Stamp");
     h.state_mut().stamp_draft.category = "Company".into();
     h.run_steps(1);
-    h.get_by_label("OK").click();
+    h.get_by_label("Place stamp").click();
     h.run_steps(2);
     assert_eq!(h.state().quick_tool, QuickTool::CustomStamp(0));
     h.get_by_label("Company");

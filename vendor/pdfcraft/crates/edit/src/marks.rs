@@ -134,17 +134,18 @@ pub struct Watermark {
     pub rotation: f64,
     /// Draw behind the page content instead of on top.
     pub behind: bool,
+    /// Repeat across the page. Size and offset then apply to each cell.
+    pub tiled: bool,
     /// Offset of the centre from the page centre, in points (right, up).
     pub offset: [f64; 2],
 }
 
 impl Watermark {
-    /// The first character of a text watermark [`add_watermark`] would refuse, because the
-    /// standard fonts can't draw it (#125). A picture watermark draws no text.
+    /// First unsupported glyph after checking standard and embedded CJK fonts.
     pub fn first_undrawable(&self) -> Option<char> {
         match self.source {
             Some(_) => None,
-            None => self.text.trim().lines().find_map(pdfcraft_fonts::first_non_win_ansi),
+            None => crate::text::watermark::face(self.text.trim()).err(),
         }
     }
 }
@@ -160,6 +161,7 @@ impl Default for Watermark {
             opacity: 0.5,
             rotation: 45.0,
             behind: false,
+            tiled: false,
             offset: [0.0; 2],
         }
     }

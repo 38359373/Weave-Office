@@ -208,7 +208,12 @@ fn run(task: ExportTask<'_>, mut sink: impl FnMut(&str, Vec<u8>) -> Result<(), S
         }
         ExportKind::Text => {
             set(0, None);
-            match ex.text_of(&pages).and_then(|text| sink(&format!("{stem}.txt"), text.into_bytes())) {
+            match ex.text_of(&pages).and_then(|text| {
+                if text.trim().is_empty() {
+                    return Err(tl!("No text found. Run OCR on scanned pages first.").to_string());
+                }
+                sink(&format!("{stem}.txt"), text.into_bytes())
+            }) {
                 Ok(()) => {
                     if total == 1 {
                         crate::i18n::fmt(tl!("Exported the text of 1 page"), &[])
@@ -238,7 +243,17 @@ impl PdfCraftApp {
             return;
         }
         let Some(doc) = self.session.get(id) else { return };
-        let src = doc.export_source();
+        let src = if kind == ExportKind::Text {
+            match doc.text_export_source() {
+                Ok(src) => src,
+                Err(error) => {
+                    self.notify(crate::i18n::fmt(tl!("Export stopped: {e}"), &[("e", &error)]));
+                    return;
+                }
+            }
+        } else {
+            doc.export_source()
+        };
         let stem = doc.name.trim_end_matches(".pdf").trim_end_matches(".PDF").to_string();
         let pages = self.export_draft.range.pages(src.pages);
         let dpi = self.export_draft.dpi;

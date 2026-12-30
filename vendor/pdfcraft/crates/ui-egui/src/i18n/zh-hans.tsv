@@ -2387,7 +2387,7 @@ animation effects	Off	关
 @plural	{fields} builds some field names as it runs, so those reads aren't checked.|{fields} build some field names as they run, so those reads aren't checked.	{fields} 在运行时才拼出部分字段名称，因此这些读取不会被检查。
 @plural	{fields} is missing|{fields} are missing	缺少 {fields}
 	Scan	扫描
-	Sign a sheet of white paper and take a photo of it in bright, even light (use the flash). Choose the photo or drop it here: PdfCraft finds the signature and removes the paper.	在白纸上签名，并在明亮、均匀的光线下拍照（使用闪光灯）。选择照片或将其拖放到此处：PdfCraft 会找到签名并去除纸张背景。
+	Choose or drop a photo. Adjust the frame around the signature on white paper.	选择或拖入白纸签名照片，拖动边框选取签名。
 	Choose photo…	选择照片…
 	No photo chosen	未选择照片
 	Photo	照片
@@ -2543,3 +2543,56 @@ animation effects	Off	关
 	Options for this reply	此回复的选项
 	Export value	导出值
 	Show Page Edge Shadows	显示页面边缘阴影
+	Create signature…	新建签名…
+	Use signature	使用签名
+	Place saved signature	点击后在页面上放置签名
+	Remove saved signature	删除已保存的签名
+	Edit signature	编辑签名
+	Remove this saved signature?	从本机删除此签名？
+	Add {what}	添加{what}
+	Use {what}	使用{what}
+	Place saved {what}	点击后在页面上放置{what}
+	Remove saved {what}	删除已保存的{what}
+signature pad	Type	输入
+signature pad	Draw	手写
+signature pad	Image	图片
+signature pad	Scan	照片提取
+	Click on the page to place the signature. Esc cancels.	单击页面放置签名，按 Esc 取消。
+	Click on the page to place the stamp. Esc cancels.	单击页面放置图章，按 Esc 取消。
+	My stamps	我的图章
+	Reviewed	已复核
+	Enter the stamp text	请输入图章文字
+	Could not draw this stamp	无法绘制此图章
+	Rectangular stamp	矩形章
+	Round stamp	圆形章
+	Name or team	姓名或部门
+	Review decision	审批意见
+	Date or note	日期或备注
+	Diameter	直径
+	Remove white background	去除白底
+	Save to my stamps	保存到我的图章
+	Place stamp	放置图章
+	Design a stamp…	新建图章…
+	Import a stamp…	导入图片或 PDF…
+	Could not open this file	无法打开此文件
+	This file does not allow copying	此文档不允许复制内容
+	Page not found	该页不存在
+	This page is too large to use as a stamp	页面过大，无法用作图章
+	Choose an image or PDF under 64 MB	请选择 64 MB 以内的图片或 PDF
+	My signatures	我的签名
+	Save to my signatures	保存到我的签名
+	Remove this saved stamp?	移除此图章？
+	All stamps	全部图章
+	The signature library changed. Please select the signature again.	签名列表已修改，请重新选择签名。
+	Color	颜色
+	Edit stamp	编辑图章
+	Update and place	更新并盖章
+	The stamp library changed. Please select the stamp again.	图章列表已修改，请重新选择图章。
+	Markdown (.md)	Markdown（.md）
+	Page images (PNG, JPG, TIFF)	逐页图片（PNG、JPG、TIFF）
+	Combine into one image	合成长图
+	Separate PDF for each page	逐页导出 PDF
+	Print pages	打印页面
+	Page templates	页面模板
+	Click or drop an image	点击添加或拖入图片
+	No text found. Run OCR on scanned pages first.	未检测到可提取的文字，请先运行 OCR 识别扫描件。

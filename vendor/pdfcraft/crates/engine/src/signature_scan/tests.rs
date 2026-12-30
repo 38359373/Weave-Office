@@ -1,5 +1,16 @@
 use super::*;
 
+#[test]
+fn transparent_photos_are_composited_over_white_paper_before_scanning() {
+    let rgba = image::RgbaImage::from_fn(90, 45, |x, _| image::Rgba([90, 0, 10, [0, 128, 255][(x / 30) as usize]]));
+    let mut buffer = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(rgba).write_to(&mut buffer, ImageFormat::Png).unwrap();
+    let photo = SignaturePhoto::from_bytes(&buffer.into_inner()).unwrap();
+    assert_eq!(photo.rgb().get_pixel(10, 10).0, [255; 3]);
+    assert_eq!(photo.rgb().get_pixel(40, 10).0, [172, 127, 132]);
+    assert_eq!(photo.rgb().get_pixel(80, 10).0, [90, 0, 10]);
+}
+
 /// A gray "photo": `paper(x, y)` brightness with dark ink rectangles `[x, y, w, h]`.
 fn photo(width: usize, height: usize, paper: impl Fn(usize, usize) -> u8, ink: &[[usize; 4]], ink_value: u8) -> Vec<u8> {
     let mut out = vec![0; width * height];

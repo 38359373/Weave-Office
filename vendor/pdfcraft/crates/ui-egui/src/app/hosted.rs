@@ -2,10 +2,31 @@
 use super::*;
 use std::path::Path;
 
+mod pickers;
+
 impl PdfCraftApp {
     /// Install the host's File and quick access controls in the editor mode row.
     pub fn set_host_header_prefix(&mut self, prefix: Option<HostHeaderPrefix>) {
         self.host_header_prefix = prefix;
+    }
+
+    /// A gallery update from a different tab (or a failed save) must not leave
+    /// a deleted signature armed or implicitly substitute another one.
+    pub fn hosted_cancel_signature_placement(&mut self) {
+        self.placement_signature = None;
+        if matches!(self.quick_tool, QuickTool::Fill(fill_sign::FillTool::Signature | fill_sign::FillTool::Initials)) {
+            self.quick_tool = QuickTool::Select;
+            self.toast = None;
+        }
+    }
+
+    pub fn hosted_reset_signature_previews(&mut self) {
+        self.saved_signature_previews = [None, None];
+        self.other_previews.clear();
+        self.signature_remove = None;
+        self.stamp_remove = None;
+        self.stamp_previews.clear();
+        self.signature_preview = None;
     }
 
     /// Route every advanced file export through the host's live path-protection policy.
@@ -123,6 +144,15 @@ impl PdfCraftApp {
                 | "view.home"
                 | "view.palette"
                 | "print.dialog"
+                | "export.docx"
+                | "export.xlsx"
+                | "export.pptx"
+                | "export.html"
+                | "export.rtf"
+                | "export.markdown"
+                | "export.image"
+                | "export.long_image"
+                | "export.page_pdfs"
         ) || id.starts_with("view.theme")
     }
 
@@ -200,17 +230,18 @@ impl PdfCraftApp {
             let out = self.session.take_js_output(id);
             self.handle_js(id, out);
         }
-        if !self.combine_showing() {
+        let deferred = std::mem::take(&mut self.deferred_commands);
+        if !self.combine_showing() && !self.host_picker_keys(ctx) {
             self.shortcuts(ctx);
         }
-        let blocked = self.combine_showing() || self.modal_open() || self.palette_open || !ctx.input(|i| i.focused);
+        let blocked = self.combine_showing() || self.host_picker.is_some() || self.modal_open() || self.palette_open || !ctx.input(|i| i.focused);
         for view in &mut self.views {
             view.objects.set_input_blocked(blocked);
             if blocked {
                 view.auto_scroll.cancel();
             }
         }
-        self.process_pending_edits();
+        self.finish_deferred_commands(deferred);
         self.hosted_poll_background(ctx);
         self.process_file_requests();
         #[cfg(not(target_arch = "wasm32"))]
@@ -321,8 +352,12 @@ impl PdfCraftApp {
                                     }
                                 }
                                 for (id, label) in HOSTED_TABS {
-                                    if hosted_mode_tab(ui, tl!(label), self.hosted_tab_open(id)).clicked() {
+                                    let response = hosted_mode_tab(ui, tl!(label), self.hosted_tab_open(id));
+                                    if response.clicked() {
                                         self.open_hosted_tab(id);
+                                    }
+                                    if self.host_picker == Some(id) {
+                                        self.host_picker_anchor = Some(response.rect);
                                     }
                                 }
                             });
@@ -344,6 +379,7 @@ impl PdfCraftApp {
             }
         });
         self.process_pending_edits();
+        self.host_mark_picker(ui);
         dialogs::show(self, &ctx);
         self.show_progress(&ctx);
         widgets::toast(self, &ctx);
@@ -364,10 +400,10 @@ impl PdfCraftApp {
         if !self.process_pending_edits() {
             return Err("The PDF field rejected its value; correct it before continuing".into());
         }
-        if let Some((_, id)) = self.active_ids() {
-            if !self.commit_typing_in(id) {
-                return Err("The PDF has an unfinished edit that could not be committed".into());
-            }
+        if let Some((_, id)) = self.active_ids()
+            && !self.commit_typing_in(id)
+        {
+            return Err("The PDF has an unfinished edit that could not be committed".into());
         }
         Ok(())
     }
@@ -621,6 +657,9 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     fn hosted_background_export_writer_panic_finishes_instead_of_staying_busy() {
         let mut app = background_app();
+        // A blank page is rejected before the writer is reached.
+        let text = pdfcraft_engine::AddedText { text: "Invoice".into(), rect: [72.0, 300.0, 250.0, 330.0], ..Default::default() };
+        assert!(app.apply_edit(pdfcraft_engine::Edit::AddText { page: 0, text }));
         app.set_host_export_writer(Arc::new(|_, _| panic!("export writer stopped")));
         app.export_dir_override = Some(std::env::temp_dir().to_string_lossy().into_owned());
         app.start_export(export_ui::ExportKind::Text);
@@ -683,35 +722,115 @@ mod tests {
     }
 }
 
-/// Compact navigation shares the hosted Office ribbon's text-and-underline treatment.
-/// The hosted editor's tab row: (id, label). Comments and Pages open a tool rather than a mode.
-const HOSTED_TABS: [(&str, &str); 4] = [("read", "Read"), ("edit", "Edit"), ("comments", "Add comments"), ("pages", "Organize pages")];
+/// Keep the same tabs in Office and standalone hosted surfaces. The host ribbon
+/// moves excess tabs to its overflow menu when the user narrows or splits a pane.
+const HOSTED_TABS: [(&str, &str); 9] = [
+    ("read", "Read"),
+    ("edit", "Edit"),
+    ("comments", "Add comments"),
+    ("pages", "Organize pages"),
+    ("watermark", "Watermark"),
+    ("sign", "Signature"),
+    ("stamp", "Stamp"),
+    ("convert", "Convert"),
+    ("tools", "All tools"),
+];
 
 impl PdfCraftApp {
     fn hosted_tab_open(&self, id: &str) -> bool {
-        match id {
-            "read" => self.mode == Mode::Read && !self.left_open,
-            "edit" => self.mode == Mode::Edit,
-            _ => false,
+        if matches!(self.dialog, Some(Dialog::Marks(pdfcraft_engine::MarkKind::Watermark))) {
+            return id == "watermark";
         }
+        if let Some(picker) = self.host_picker {
+            return picker == id;
+        }
+        if matches!(self.quick_tool, QuickTool::Stamp(_) | QuickTool::CustomStamp(_)) {
+            return id == "stamp";
+        }
+        if matches!(self.quick_tool, QuickTool::Fill(_)) {
+            return id == "sign";
+        }
+        let current = if self.views.get(self.active.unwrap_or(usize::MAX)).is_some_and(|v| v.organize) {
+            "pages"
+        } else if self.left_open {
+            match self.left {
+                LeftPanel::Tool("comment") => "comments",
+                LeftPanel::Tool("stamp") => "stamp",
+                LeftPanel::Tool("edit") => "edit",
+                LeftPanel::Tool("fill_sign") => "sign",
+                LeftPanel::Tool("export") => "convert",
+                _ => "tools",
+            }
+        } else {
+            match self.mode {
+                Mode::Edit => "edit",
+                Mode::Sign => "sign",
+                Mode::Convert => "convert",
+                _ => "read",
+            }
+        };
+        id == current
     }
 
     fn open_hosted_tab(&mut self, id: &str) {
-        match id {
-            "read" => {
-                self.select_mode(Mode::Read);
-                self.left_open = false;
+        if self.modal_open() {
+            return;
+        }
+        self.clear_placement_hint();
+        let old_picker = self.host_picker.take();
+        self.signature_remove = None;
+        self.stamp_remove = None;
+        if matches!(id, "sign" | "stamp") {
+            if old_picker == Some(id) {
+                return;
             }
-            "edit" => self.select_mode(Mode::Edit),
+            if let Err(e) = self.hosted_flush() {
+                self.notify(e);
+                return;
+            }
+            // Only page organisation has to leave its grid. Ordinary reading and
+            // editing keep their side panes and page position while choosing a mark.
+            if self.hosted_tab_open("pages") || self.is_preparing() {
+                self.switch_mode(Mode::Read, true);
+            }
+            self.quick_tool = QuickTool::Select;
+            self.placement_signature = None;
+            self.host_picker_anchor = None;
+            self.host_picker = Some(if id == "stamp" { "stamp" } else { "sign" });
+            return;
+        }
+        if id == "watermark" {
+            if let Err(e) = self.hosted_flush() {
+                self.notify(e);
+                return;
+            }
+            self.run_command("edit.watermark");
+            return;
+        }
+        let mode = match id {
+            "read" => Mode::Read,
+            "edit" => Mode::Edit,
+            "convert" => Mode::Convert,
+            "comments" | "pages" | "tools" => Mode::AllTools,
+            _ => return,
+        };
+        // Flush the paragraph before switching away. A selected stamp or signing tool
+        // must never place a mark on the next click in another workspace.
+        self.switch_mode(mode, true);
+        if mode != Mode::Edit {
+            self.quick_tool = QuickTool::Select;
+        }
+        if id != "comments" && self.right == Some(RightPanel::Comments) {
+            self.choose_right_panel(None);
+        }
+        match id {
+            "read" => self.left_open = false,
             "comments" => {
-                self.enter_mode(Mode::AllTools);
                 self.select_tool("comment");
                 self.choose_right_panel(Some(RightPanel::Comments));
             }
-            "pages" => {
-                self.enter_mode(Mode::AllTools);
-                self.select_tool("organize");
-            }
+            "pages" => self.select_tool("organize"),
+            "tools" => self.all_tools_full = false,
             _ => {}
         }
     }
@@ -725,7 +844,7 @@ impl weave_ribbon::HostedRibbon for PdfCraftApp {
             return weave_ribbon::Tabs::default();
         }
         weave_ribbon::Tabs {
-            tabs: HOSTED_TABS.iter().map(|(id, label)| weave_ribbon::Tab::new(*id, tl!(label))).collect(),
+            tabs: HOSTED_TABS.iter().map(|(id, label)| weave_ribbon::Tab::new(*id, tl!(label)).dropdown(matches!(*id, "sign" | "stamp"))).collect(),
             active: HOSTED_TABS.iter().find(|(id, _)| self.hosted_tab_open(id)).map(|(id, _)| (*id).to_owned()),
         }
     }
@@ -745,8 +864,11 @@ impl weave_ribbon::HostedRibbon for PdfCraftApp {
             .unwrap_or((false, false))
     }
 
-    fn ribbon_tab_rects(&mut self, _: Vec<(String, egui::Rect)>) {
+    fn ribbon_tab_rects(&mut self, rects: Vec<(String, egui::Rect)>) {
         self.host_tabs = true;
+        if let Some(picker) = self.host_picker {
+            self.host_picker_anchor = rects.iter().find(|(id, _)| id == picker).map(|(_, r)| *r).or_else(|| rects.last().map(|(_, r)| *r));
+        }
     }
 }
 

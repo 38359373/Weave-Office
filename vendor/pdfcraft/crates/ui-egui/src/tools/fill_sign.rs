@@ -32,6 +32,24 @@ pub enum FillTool {
 pub const FILL_TOOLS: [FillTool; 8] =
     [FillTool::Text, FillTool::Cross, FillTool::Check, FillTool::Dot, FillTool::Line, FillTool::Date, FillTool::Signature, FillTool::Initials];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PenWidth {
+    Thin,
+    #[default]
+    Medium,
+    Thick,
+}
+
+impl PenWidth {
+    fn points(self) -> f64 {
+        match self {
+            Self::Thin => 0.8,
+            Self::Medium => 1.5,
+            Self::Thick => 2.6,
+        }
+    }
+}
+
 /// A saved signature or initials: drawn strokes (normalised to the pad width, y up) or typed
 /// text (drawn in the script font), or a locally imported image.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -39,17 +57,36 @@ pub enum SavedSig {
     Drawn(Vec<Vec<[f32; 2]>>),
     Typed(String),
     Image(#[serde(with = "image_data")] SignatureImage),
+    // Keep the original serialized variants for black signatures at the default weight.
+    Handwritten { strokes: Vec<Vec<[f32; 2]>>, ink: [u8; 3], width: PenWidth },
+    Lettering { text: String, ink: [u8; 3] },
 }
 
 impl SavedSig {
+    fn ink(&self) -> [u8; 3] {
+        match self {
+            Self::Handwritten { ink, .. } | Self::Lettering { ink, .. } => *ink,
+            _ => [0; 3],
+        }
+    }
+    fn width(&self) -> PenWidth {
+        match self {
+            Self::Handwritten { width, .. } => *width,
+            _ => PenWidth::Medium,
+        }
+    }
+    fn lettering(text: String, ink: [u8; 3]) -> Self {
+        if ink == [0; 3] { Self::Typed(text) } else { Self::Lettering { text, ink } }
+    }
+
     /// This signature as the graphic of a visible digital signature. `None` for typed text the
     /// script font has nothing to draw for.
     pub fn graphic(&self) -> Option<pdfcraft_engine::sign::Graphic> {
         match self {
-            SavedSig::Drawn(strokes) => Some(pdfcraft_engine::sign::Graphic::Strokes(
+            SavedSig::Drawn(strokes) | SavedSig::Handwritten { strokes, .. } => Some(pdfcraft_engine::sign::Graphic::Strokes(
                 strokes.iter().map(|s| s.iter().map(|p| [f64::from(p[0]), f64::from(p[1])]).collect()).collect(),
             )),
-            SavedSig::Typed(text) => pdfcraft_engine::typed_signature_graphic(text),
+            SavedSig::Typed(text) | SavedSig::Lettering { text, .. } => pdfcraft_engine::typed_signature_graphic(text),
             SavedSig::Image(image) => Some(image.graphic()),
         }
     }
@@ -78,6 +115,8 @@ pub(crate) mod image_data {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SigDraft {
     pub strokes: Vec<Vec<[f32; 2]>>,
+    ink: [u8; 3],
+    width: PenWidth,
     pub text: String,
     /// The Draw tab (otherwise Type).
     pub drawing: bool,
@@ -92,6 +131,13 @@ pub struct SigDraft {
     pub initials: bool,
     /// Replacing an existing saved value.
     pub editing: bool,
+    /// Replacing a specific entry must not re-order the gallery on Cancel.
+    pub(crate) original: Option<SavedSig>,
+    pub(crate) personal: bool,
+    pub(crate) keep: bool,
+    image_original: Option<SignatureImage>,
+    remove_white: bool,
+    imported: Option<SignatureImage>,
 }
 
 impl SigDraft {
@@ -103,8 +149,18 @@ impl SigDraft {
     /// Edit a copy of the saved value; Cancel must leave the original untouched.
     pub fn from_saved(initials: bool, saved: &SavedSig) -> Self {
         match saved {
-            SavedSig::Drawn(strokes) => Self { strokes: strokes.clone(), drawing: true, initials, editing: true, ..Default::default() },
-            SavedSig::Typed(text) => Self { text: text.clone(), initials, editing: true, ..Default::default() },
+            SavedSig::Drawn(strokes) | SavedSig::Handwritten { strokes, .. } => Self {
+                strokes: strokes.clone(),
+                ink: saved.ink(),
+                width: saved.width(),
+                drawing: true,
+                initials,
+                editing: true,
+                ..Default::default()
+            },
+            SavedSig::Typed(text) | SavedSig::Lettering { text, .. } => {
+                Self { text: text.clone(), ink: saved.ink(), initials, editing: true, ..Default::default() }
+            }
             SavedSig::Image(image) => Self { image: Some(image.clone()), image_mode: true, initials, editing: true, ..Default::default() },
         }
     }
@@ -136,6 +192,7 @@ impl SigDraft {
         } else {
             !self.text.trim().is_empty()
                 && self.text.chars().take(pdfcraft_engine::MAX_SIGNATURE_CHARS + 1).count() <= pdfcraft_engine::MAX_SIGNATURE_CHARS
+                && pdfcraft_engine::script_missing(&self.text).is_none()
         }
     }
 
@@ -144,10 +201,12 @@ impl SigDraft {
             self.ready().then(|| self.image.clone().map(SavedSig::Image)).flatten()
         } else if self.image_mode {
             self.image.clone().map(SavedSig::Image)
+        } else if self.drawing && (self.ink != [0; 3] || self.width != PenWidth::Medium) {
+            Some(SavedSig::Handwritten { strokes: self.strokes.clone(), ink: self.ink, width: self.width })
         } else if self.drawing {
             Some(SavedSig::Drawn(self.strokes.clone()))
         } else {
-            Some(SavedSig::Typed(self.text.trim().to_string()))
+            Some(SavedSig::lettering(self.text.trim().to_string(), self.ink))
         }
     }
 }
@@ -292,21 +351,34 @@ pub fn typed_signature_at(page: usize, at: [f64; 2], text: &str, height: f64, ro
 /// Place a saved signature or initials, upright as `info`'s page is displayed.
 pub fn place(page: usize, info: &PageInfo, at: [f64; 2], sig: &SavedSig, initials: bool, author: &str) -> Option<Edit> {
     let rotation = i64::from(info.rotation);
-    match sig {
-        SavedSig::Drawn(strokes) => signature_at(page, at, strokes, rotation, author),
+    let mut edit = match sig {
+        SavedSig::Drawn(strokes) | SavedSig::Handwritten { strokes, .. } => signature_at(page, at, strokes, rotation, author),
         SavedSig::Image(image) => image.edit(page, info, at, initials, author),
-        SavedSig::Typed(text) => {
+        SavedSig::Typed(text) | SavedSig::Lettering { text, .. } => {
             let [left, bottom, right, top] = pdfcraft_engine::script_outline(text).bounds();
             let height = if initials { 24.0_f64 } else { 32.0_f64 };
             // Keep long names within the same placement width as drawn signatures.
             let height = height.min(150.0 * (top - bottom).max(0.1) / (right - left).max(0.01));
             typed_signature_at(page, at, text, height, rotation, author)
         }
+    }?;
+    if let Edit::AddAnnotation(note) = &mut edit {
+        note.style.color = sig.ink().map(|v| f64::from(v) / 255.);
+        if matches!(note.shape, Shape::Signature { .. }) {
+            note.style.width = sig.width().points();
+        }
     }
+    Some(edit)
 }
 
 /// The text in the script font as a picture (`w`×`h` px, black on transparent), for previews.
-pub(crate) fn script_preview(text: &str, w: usize, h: usize) -> egui::ColorImage {
+#[cfg(test)]
+fn script_preview(text: &str, w: usize, h: usize) -> egui::ColorImage {
+    ink_preview(text, w, h, [0; 3])
+}
+
+fn ink_preview(text: &str, w: usize, h: usize, [r, g, b]: [u8; 3]) -> egui::ColorImage {
+    let ink = Color32::from_rgb(r, g, b);
     let o = pdfcraft_engine::script_outline(text);
     let mut img = egui::ColorImage::filled([w, h], Color32::TRANSPARENT);
     let [left, bottom, right, top] = o.bounds();
@@ -347,7 +419,7 @@ pub(crate) fn script_preview(text: &str, w: usize, h: usize) -> egui::ColorImage
             if winding == 0 {
                 let (from, to) = (start.round().clamp(0.0, w as f64) as usize, x.round().clamp(0.0, w as f64) as usize);
                 for px in from..to {
-                    img[(px, y)] = Color32::BLACK;
+                    img[(px, y)] = ink;
                 }
             }
         }
@@ -355,10 +427,91 @@ pub(crate) fn script_preview(text: &str, w: usize, h: usize) -> egui::ColorImage
     img
 }
 
+/// A preview chooses an in-memory placement. Merely choosing one must not
+/// reorder the library or write its (potentially large) images to disk.
+pub(crate) fn personal_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp, t: &Tokens) -> Option<&'static str> {
+    let mut command = None;
+    let mut use_saved = None;
+    if app.signature.is_some() {
+        crate::widgets::section_title(ui, tl!("My signatures"));
+    }
+    app.other_previews.resize_with(app.other_signatures.len(), || None);
+    for (i, sig) in app.signature.iter().chain(app.other_signatures.iter()).enumerate() {
+        ui.push_id(("personal-signature", i), |ui| {
+            ui.horizontal(|ui| {
+                let (r, response) = ui.allocate_exact_size(vec2((ui.available_width() - 66.).max(112.), 68.), Sense::click());
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tl!("Use signature")));
+                let active = app.quick_tool == crate::QuickTool::Fill(FillTool::Signature)
+                    && app.placement_signature.as_ref().or(app.signature.as_ref()) == Some(sig);
+                ui.painter().rect_filled(r, 5., Color32::WHITE);
+                ui.painter().rect_stroke(
+                    r,
+                    5.,
+                    Stroke::new(1., if active || response.hovered() { t.accent } else { t.border }),
+                    egui::StrokeKind::Inside,
+                );
+                let cache = if i == 0 { &mut app.saved_signature_previews[0] } else { &mut app.other_previews[i - 1] };
+                if ui.is_rect_visible(r) {
+                    paint_saved(ui, r.shrink(6.), sig, cache, &format!("personal-signature-{i}"));
+                } else {
+                    *cache = None;
+                }
+                if response.on_hover_text(tl!("Place saved signature")).clicked() {
+                    use_saved = Some((sig.clone(), false));
+                }
+                if crate::icons::button(ui, "pencil", 24., false, tl!("Edit signature")).clicked() {
+                    use_saved = Some((sig.clone(), true));
+                }
+                if crate::icons::button(ui, "x", 24., false, tl!("Remove saved signature")).clicked() {
+                    app.signature_remove = Some(i);
+                }
+            });
+            if app.signature_remove == Some(i) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tl!("Remove this saved signature?"));
+                    if ui.button(tl!("Remove")).clicked() {
+                        command = Some(i);
+                    }
+                    if ui.button(tl!("Cancel")).clicked() {
+                        app.signature_remove = None;
+                    }
+                });
+            }
+        });
+    }
+    if crate::widgets::ghost_button(ui, "plus", tl!("Create signature…")).clicked() {
+        app.create_personal_signature();
+    }
+    if let Some((sig, edit)) = use_saved {
+        app.signature_remove = None;
+        if edit {
+            app.signature_draft = SigDraft { personal: true, keep: true, original: Some(sig.clone()), ..SigDraft::from_saved(false, &sig) };
+            app.signature_preview = None;
+            app.quick_tool = crate::QuickTool::Select;
+            app.dialog = Some(crate::Dialog::Signature);
+        } else {
+            app.placement_signature = Some(sig);
+            app.quick_tool = crate::QuickTool::Fill(FillTool::Signature);
+            app.notify_tr("Click on the page to place the signature. Esc cancels.");
+        }
+    }
+    if let Some(i) = command {
+        app.signature_remove = None;
+        app.quick_tool = crate::QuickTool::Select;
+        if i == 0 {
+            return Some("sign.fill.signature.remove");
+        }
+        if i <= app.other_signatures.len() {
+            app.other_signatures.remove(i - 1);
+        }
+    }
+    None
+}
+
 /// Saved previews and add/remove controls, shared by the left panel and quick-tool picker.
 pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp, t: &Tokens) -> Option<&'static str> {
     ui.set_width(ui.available_width().clamp(240.0, 248.0));
-    let mut command = None;
+    let mut command = if app.hosted { personal_entries(ui, app, t) } else { None };
     for (i, (saved, what, use_id, change_id, remove_id)) in [
         (app.signature.as_ref(), "signature", "sign.fill.signature", "sign.fill.signature.change", "sign.fill.signature.remove"),
         (app.initials.as_ref(), "initials", "sign.fill.initials", "sign.fill.initials.change", "sign.fill.initials.remove"),
@@ -366,6 +519,9 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp,
     .into_iter()
     .enumerate()
     {
+        if app.hosted && i == 0 {
+            continue;
+        }
         let label = |template: &str| crate::i18n::fmt(tl!(template), &[("what", tl!(what))]);
         let Some(saved) = saved else {
             if crate::widgets::ghost_button(ui, "plus", &label("Add {what}")).clicked() {
@@ -406,9 +562,9 @@ pub(crate) fn signature_entries(ui: &mut egui::Ui, app: &mut crate::PdfCraftApp,
 pub(crate) fn paint_saved(ui: &egui::Ui, rect: egui::Rect, saved: &SavedSig, cache: &mut Option<(SavedSig, egui::TextureHandle)>, key: &str) {
     let painter = ui.painter_at(rect);
     match saved {
-        SavedSig::Typed(text) => {
+        SavedSig::Typed(text) | SavedSig::Lettering { text, .. } => {
             if cache.as_ref().is_none_or(|(s, _)| s != saved) {
-                *cache = Some((saved.clone(), ui.ctx().load_texture(key, script_preview(text, 480, 104), egui::TextureOptions::LINEAR)));
+                *cache = Some((saved.clone(), ui.ctx().load_texture(key, ink_preview(text, 480, 104, saved.ink()), egui::TextureOptions::LINEAR)));
             }
             if let Some((_, tex)) = cache {
                 let size = vec2(480.0, 104.0) * (rect.width() / 480.0).min(rect.height() / 104.0);
@@ -421,7 +577,7 @@ pub(crate) fn paint_saved(ui: &egui::Ui, rect: egui::Rect, saved: &SavedSig, cac
             }
         }
         SavedSig::Image(image) => image_preview(ui, rect, image, cache),
-        SavedSig::Drawn(strokes) => {
+        SavedSig::Drawn(strokes) | SavedSig::Handwritten { strokes, .. } => {
             let bounds = strokes
                 .iter()
                 .flatten()
@@ -435,7 +591,8 @@ pub(crate) fn paint_saved(ui: &egui::Ui, rect: egui::Rect, saved: &SavedSig, cac
                         .filter(|p| p.iter().all(|v| v.is_finite()))
                         .map(|p| rect.center() + vec2(p[0] - bounds.center().x, bounds.center().y - p[1]) * scale)
                         .collect();
-                    painter.add(egui::Shape::line(pts, Stroke::new(1.5, Color32::BLACK)));
+                    let [r, g, b] = saved.ink();
+                    painter.add(egui::Shape::line(pts, Stroke::new(saved.width().points() as f32, Color32::from_rgb(r, g, b))));
                 }
             }
         }
@@ -454,24 +611,81 @@ pub(crate) struct PageInput<'a> {
     pub(crate) date_text: &'a Result<String, String>,
 }
 
+/// Use the same displayed left edge and centre as the engine for all three signature types.
+/// A typed name becomes a texture once, not once per pointer event.
+fn signature_cursor(
+    cx: PageToolContext<'_>,
+    pointer: Pos2,
+    saved: &SavedSig,
+    initials: bool,
+    preview: &mut Option<(SavedSig, egui::TextureHandle)>,
+) -> Option<[f64; 2]> {
+    let PageToolContext { ui, xf, info, page, .. } = cx;
+    let p = info.pages.get(page)?;
+    let rotation = i64::from(p.rotation);
+    let (w, h, texture) = match saved {
+        SavedSig::Image(image) => {
+            let [w, h] = image.size();
+            let scale = (150. / w as f32).min(if initials { 24. } else { 32. } / h as f32);
+            (w as f32 * scale, h as f32 * scale, Some((image_texture(ui, image, preview), 1.0)))
+        }
+        SavedSig::Typed(text) | SavedSig::Lettering { text, .. } => {
+            if preview.as_ref().is_none_or(|(s, tex)| s != saved || tex.size() == [920, 300]) {
+                let [left, bottom, right, top] = pdfcraft_engine::script_outline(text).bounds();
+                let aspect = ((right - left) / (top - bottom).max(0.1)).clamp(0.02, 200.);
+                let h = (960. / aspect).min(180.).round().max(1.) as usize;
+                let w = (h as f64 * aspect).round().max(1.) as usize;
+                let tex = ui.ctx().load_texture("typed-signature-cursor", ink_preview(text, w, h, saved.ink()), egui::TextureOptions::LINEAR);
+                *preview = Some((saved.clone(), tex));
+            }
+            let (_, tex) = preview.as_ref()?;
+            let aspect = tex.size()[0] as f32 / tex.size()[1] as f32;
+            let h = (150. / aspect).min(if initials { 24. } else { 32. });
+            (h * aspect, h, Some((tex.id(), 0.90)))
+        }
+        SavedSig::Drawn(strokes) | SavedSig::Handwritten { strokes, .. } => {
+            let (lo, hi) = strokes.iter().flatten().fold((f32::MAX, f32::MIN), |(a, b), pt| (a.min(pt[1]), b.max(pt[1])));
+            (150., (hi - lo).max(0.05) * 150., None)
+        }
+    };
+    let (vx, vy) = xf.screen_to_view(pointer);
+    let x = vx.min((xf.pw - w).max(0.));
+    let y = vy.max(h / 2.).min((xf.ph - h / 2.).max(0.));
+    let at = p.view_to_user(x, y).map(f64::from);
+    if let Some((id, padding)) = texture {
+        // script_preview reserves 5% of the height above and below the ink.
+        let left = pdfcraft_engine::displayed_offset(rotation, at, f64::from((w - w / padding) / 2.), 0.);
+        let rect = pdfcraft_engine::signature_image::upright_box(rotation, left, f64::from(w / padding), f64::from(h / padding))?;
+        xf.paint_user_image(ui.painter(), id, p, rect, rotation, Color32::WHITE);
+    } else if let SavedSig::Drawn(strokes) | SavedSig::Handwritten { strokes, .. } = saved {
+        let [r, g, b] = saved.ink();
+        let min = strokes.iter().flatten().map(|pt| pt[1]).fold(f32::MAX, f32::min);
+        for stroke in strokes.iter().filter(|s| s.len() >= 2) {
+            let points = stroke.iter().map(|pt| xf.norm_to_screen((x + 150. * pt[0]) / xf.pw, (y + h / 2. - 150. * (pt[1] - min)) / xf.ph)).collect();
+            ui.painter_at(xf.rect)
+                .add(egui::Shape::line(points, Stroke::new((xf.zoom() * saved.width().points() as f32).max(0.8), Color32::from_rgb(r, g, b))));
+        }
+    }
+    Some(at)
+}
+
 /// Preview and clicks with a Fill & Sign tool on one page.
 pub(crate) fn page_input(cx: PageToolContext<'_>, input: PageInput<'_>, view: &mut DocView) -> Option<FillAction> {
-    let PageToolContext { ui, resp, xf, ptr, page, info, .. } = cx;
+    let PageToolContext { resp, xf, ptr, page, info, .. } = cx;
     let PageInput { tool, text_size, text_color, signature, initials, preview, author, date_text } = input;
     let pointer = ptr.within(xf.rect)?;
     let p = info.pages.get(page)?;
-    let at = to_user(xf, info, page, pointer);
+    let mut at = to_user(xf, info, page, pointer);
     let saved = match tool {
         FillTool::Signature => signature,
         FillTool::Initials => initials,
         _ => None,
     };
-    if let Some(SavedSig::Image(image)) = saved {
-        if let Some(rect) = image.rect(p, at, tool == FillTool::Initials) {
-            let tex = image_texture(ui, image, preview);
-            xf.paint_user_image(ui.painter(), tex, p, rect, i64::from(p.rotation), Color32::WHITE);
-            view.cursor.claim(Layer::ToolArea, egui::CursorIcon::None);
-        }
+    if let Some(sig) = saved
+        && let Some(anchor) = signature_cursor(cx, pointer, sig, tool == FillTool::Initials, preview)
+    {
+        at = anchor;
+        view.cursor.claim(Layer::ToolArea, egui::CursorIcon::None);
     } else {
         view.cursor.claim(Layer::ToolArea, if tool == FillTool::Text { egui::CursorIcon::Text } else { egui::CursorIcon::Crosshair });
     }
@@ -605,25 +819,38 @@ pub(crate) fn signature_pad(
     let what = if d.initials { tl!("initials") } else { tl!("signature") };
     let title = if d.editing { tl!("Change {what}") } else { tl!("Create {what}") };
     ui.label(egui::RichText::new(crate::i18n::fmt(title, &[("what", what)])).font(crate::theme::semibold(18.0)));
-    ui.horizontal(|ui| {
-        if crate::widgets::pill_button(ui, tl_ctx!("signature pad", "Type"), !d.drawing && !d.image_mode && !d.scan_mode).clicked() {
-            d.drawing = false;
-            d.image_mode = false;
+    let width = ui.available_width().clamp(200., 560.);
+    let height = (ui.ctx().content_rect().height() - 258.).clamp(122., 250.);
+    let mut focus_name = false;
+    ui.horizontal_wrapped(|ui| {
+        if crate::widgets::pill_button(ui, tl_ctx!("signature pad", "Image"), d.image_mode).clicked() && !d.image_mode {
+            d.image_mode = true;
+            if d.scan_mode {
+                d.image = d.imported.take();
+            }
             d.scan_mode = false;
         }
-        if crate::widgets::pill_button(ui, tl!("Draw"), d.drawing && !d.image_mode && !d.scan_mode).clicked() {
+        if crate::widgets::pill_button(ui, tl_ctx!("signature pad", "Draw"), d.draw_tab()).clicked() {
+            if d.scan_mode {
+                d.image = d.imported.take();
+            }
             d.drawing = true;
             d.image_mode = false;
             d.scan_mode = false;
         }
-        if crate::widgets::pill_button(ui, tl!("Image"), d.image_mode).clicked() {
-            d.image_mode = true;
+        if crate::widgets::pill_button(ui, tl_ctx!("signature pad", "Type"), !d.drawing && !d.image_mode && !d.scan_mode).clicked() {
+            focus_name = true;
+            if d.scan_mode {
+                d.image = d.imported.take();
+            }
+            d.drawing = false;
+            d.image_mode = false;
             d.scan_mode = false;
         }
-        if crate::widgets::pill_button(ui, tl!("Scan"), d.scan_mode).clicked() && !d.scan_mode {
+        if crate::widgets::pill_button(ui, tl_ctx!("signature pad", "Scan"), d.scan_mode).clicked() && !d.scan_mode {
+            d.imported = d.image.take();
             d.scan_mode = true;
             d.image_mode = false;
-            // The Image tab shares the result; show this tab's own again.
             if let Some(scan) = d.scan.as_mut() {
                 scan.rescan_in_background(&mut d.image, true, Some(ui.ctx()));
             }
@@ -631,38 +858,105 @@ pub(crate) fn signature_pad(
     });
     ui.add_space(6.0);
     if d.scan_mode {
-        let browse = scan_tab(ui, t, d, preview, photo_texture);
+        let limit = (ui.ctx().content_rect().height() - 238.).clamp(106., 452.);
+        let browse = egui::ScrollArea::vertical()
+            .id_salt("signature-photo")
+            .max_height(limit)
+            .auto_shrink([false, true])
+            .show(ui, |ui| scan_tab(ui, t, d, preview, photo_texture))
+            .inner;
         let (apply, cancel) = pad_buttons(ui, d);
         return (apply, cancel, browse);
     }
+    // Reserve a common height for the tabs so switching input methods keeps
+    // the tab strip, confirmation buttons and the drawing pad in place.
+    let bottom = ui.cursor().top() + height;
     if d.image_mode {
-        ui.label(egui::RichText::new(tl!("Choose a PNG or JPEG image (up to 4 MiB). Transparency is preserved.")).color(t.text_muted));
-        let browse = crate::widgets::ghost_button(ui, "folder", tl!("Browse…")).clicked();
-        let (rect, _) = ui.allocate_exact_size(vec2(460.0, 150.0), Sense::hover());
+        let height = if d.image.is_some() { height - 34. } else { height };
+        let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, if d.image.is_some() { tl!("Replace image") } else { tl!("Browse…") })
+        });
+        let mut browse = response.clicked();
         ui.painter().rect_filled(rect, CornerRadius::same(6), Color32::WHITE);
-        ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0, if response.hovered() { t.accent } else { t.border }),
+            egui::StrokeKind::Inside,
+        );
         if let Some(image) = &d.image {
             image_preview(ui, rect.shrink(8.0), image, preview);
+            ui.horizontal_wrapped(|ui| {
+                if d.image_original.is_some()
+                    && ui.add(crate::widgets::checkbox(&mut d.remove_white, tl!("Remove white background"))).changed()
+                    && let Some(src) = d.image_original.as_ref()
+                {
+                    let cleaned = d.remove_white.then(|| src.remove_white_background(245, 35).ok()).flatten();
+                    d.remove_white = cleaned.is_some();
+                    d.image = Some(cleaned.unwrap_or_else(|| src.clone()));
+                }
+                browse |= crate::widgets::ghost_button(ui, "folder", tl!("Browse…")).clicked();
+            });
+        } else {
+            let ink = Color32::from_rgb(58, 79, 103);
+            ui.painter().text(rect.center() - vec2(0., 24.), egui::Align2::CENTER_CENTER, "＋", crate::theme::regular(28.), ink);
+            ui.painter().text(
+                rect.center() + vec2(0., 9.),
+                egui::Align2::CENTER_CENTER,
+                tl!("Click or drop an image"),
+                crate::theme::semibold(15.),
+                ink,
+            );
+            ui.painter().text(rect.center() + vec2(0., 30.), egui::Align2::CENTER_CENTER, "PNG / JPG  ·  ≤ 4 MB", crate::theme::regular(12.), ink);
         }
         let (apply, cancel) = pad_buttons(ui, d);
         return (apply, cancel, browse);
     }
+    if d.personal || d.ink != [0; 3] || d.width != PenWidth::Medium {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(tl!("Color"));
+            for (label, ink) in [(tl!("Black"), [0, 0, 0]), (tl!("Blue"), [19, 65, 157]), (tl!("Red"), [186, 30, 44])] {
+                let rgb = ink.map(|v| f64::from(v) / 255.);
+                if crate::comments::swatch(ui, rgb, d.ink == ink, label).clicked() {
+                    d.ink = ink;
+                }
+            }
+            if d.drawing {
+                ui.add_space(8.);
+                for (width, label) in [(PenWidth::Thin, tl!("Thin")), (PenWidth::Medium, tl!("Medium")), (PenWidth::Thick, tl!("Thick"))] {
+                    if crate::widgets::pill_button(ui, label, d.width == width).clicked() {
+                        d.width = width;
+                    }
+                }
+            }
+        });
+    }
     if !d.drawing {
         let l = ui.label(egui::RichText::new(crate::i18n::fmt(tl!("Type your {what}."), &[("what", what)])).color(t.text_muted));
-        ui.add(
-            egui::TextEdit::singleline(&mut d.text)
-                .char_limit(pdfcraft_engine::MAX_SIGNATURE_CHARS)
-                .desired_width(460.0)
-                .hint_text(tl!(if d.initials { "Initials" } else { "Your name" })),
-        )
-        .labelled_by(l.id);
-        let (rect, _) = ui.allocate_exact_size(vec2(460.0, 150.0), Sense::hover());
+        let name = ui
+            .add(
+                egui::TextEdit::singleline(&mut d.text)
+                    .char_limit(pdfcraft_engine::MAX_SIGNATURE_CHARS)
+                    .desired_width((width - 12.).max(150.))
+                    .hint_text(tl!(if d.initials { "Initials" } else { "Your name" })),
+            )
+            .labelled_by(l.id);
+        if focus_name {
+            name.request_focus();
+        }
+        let height = (bottom - ui.cursor().top()).max(66.);
+        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::same(6), Color32::WHITE);
         painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-        let key = SavedSig::Typed(d.text.clone());
-        if preview.as_ref().is_none_or(|(s, _)| *s != key) {
-            let img = script_preview(&d.text, 920, 300);
+        if let Some(ch) = pdfcraft_engine::script_missing(&d.text) {
+            ui.colored_label(crate::content_ui::UNDRAWABLE, crate::content_ui::undrawable_message(ch));
+        }
+        let key = SavedSig::lettering(d.text.clone(), d.ink);
+        let size = [(width * 2.) as usize, (height * 2.) as usize];
+        if preview.as_ref().is_none_or(|(s, tex)| *s != key || tex.size() != size) {
+            let img = ink_preview(&d.text, size[0], size[1], d.ink);
             *preview = Some((key, ui.ctx().load_texture("typed-signature", img, egui::TextureOptions::LINEAR)));
         }
         if let Some((_, tex)) = preview {
@@ -678,7 +972,8 @@ pub(crate) fn signature_pad(
         d.undo_stroke();
     }
     let strokes = &mut d.strokes;
-    let (rect, resp) = ui.allocate_exact_size(vec2(460.0, 150.0), Sense::drag());
+    let height = (bottom - ui.cursor().top()).max(66.);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::same(6), Color32::WHITE);
     painter.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
@@ -686,9 +981,10 @@ pub(crate) fn signature_pad(
     // Normalised: x 0–1 across the pad, y up, in units of the pad's width.
     let norm = |p: Pos2| [(p.x - rect.left()) / rect.width(), (rect.bottom() - p.y) / rect.width()];
     if resp.drag_started() {
-        strokes.push(Vec::new());
+        let start = ui.input(|i| i.pointer.press_origin()).filter(|p| rect.contains(*p));
+        strokes.push(start.map(norm).into_iter().collect());
     }
-    if resp.dragged()
+    if (resp.dragged() || resp.drag_stopped())
         && let (Some(p), Some(s)) = (resp.interact_pointer_pos(), strokes.last_mut())
     {
         let n = norm(p.clamp(rect.min, rect.max));
@@ -698,7 +994,8 @@ pub(crate) fn signature_pad(
     }
     for s in strokes.iter() {
         let pts: Vec<Pos2> = s.iter().map(|p| pos2(rect.left() + p[0] * rect.width(), rect.bottom() - p[1] * rect.width())).collect();
-        painter.add(egui::Shape::line(pts, Stroke::new(2.0, Color32::BLACK)));
+        let [r, g, b] = d.ink;
+        painter.add(egui::Shape::line(pts, Stroke::new(d.width.points() as f32 * 1.5, Color32::from_rgb(r, g, b))));
     }
     let (apply, cancel) = pad_buttons(ui, d);
     (apply, cancel, false)
@@ -732,16 +1029,33 @@ fn image_preview(ui: &egui::Ui, rect: egui::Rect, image: &SignatureImage, cache:
 fn pad_buttons(ui: &mut egui::Ui, d: &mut SigDraft) -> (bool, bool) {
     ui.add_space(10.0);
     let (mut apply, mut cancel) = (false, false);
+    if d.personal && !d.editing {
+        ui.add(crate::widgets::checkbox(&mut d.keep, tl!("Save to my signatures")));
+    }
     ui.horizontal(|ui| {
         if d.draw_tab() && ui.add_enabled(!d.strokes.is_empty(), egui::Button::new(tl!("Undo"))).clicked() {
             d.undo_stroke();
         }
-        if ui.button(tl!("Clear")).clicked() {
-            d.strokes.clear();
-            d.text.clear();
-            d.image = None;
+        let clearable = if d.scan_mode {
+            d.scan.is_some()
+        } else if d.image_mode {
+            d.image.is_some()
+        } else if d.drawing {
+            !d.strokes.is_empty()
+        } else {
+            !d.text.is_empty()
+        };
+        if ui.add_enabled(clearable, egui::Button::new(tl!("Clear"))).clicked() {
             if d.scan_mode {
                 d.scan = None;
+                d.image = None;
+            } else if d.image_mode {
+                d.image = None;
+                d.image_original = None;
+            } else if d.drawing {
+                d.strokes.clear();
+            } else {
+                d.text.clear();
             }
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -774,6 +1088,13 @@ struct PickedImage {
 }
 
 impl crate::PdfCraftApp {
+    pub(crate) fn create_personal_signature(&mut self) {
+        self.signature_draft = SigDraft { personal: true, keep: true, image_mode: true, ..Default::default() };
+        self.signature_preview = None;
+        self.quick_tool = crate::QuickTool::Select;
+        self.dialog = Some(crate::Dialog::Signature);
+    }
+
     /// Browse asynchronously, answering only into the dialog (and tab) that asked for the image
     /// or, on the Scan tab, the photo.
     pub(crate) fn pick_signature_image(&mut self) {
@@ -865,10 +1186,12 @@ impl crate::PdfCraftApp {
     }
 
     fn use_signature_image(&mut self, result: Result<SignatureImage, String>) {
-        let cleaned = result.and_then(|image| image.remove_white_background(245, 35).map_err(|e| e.to_string()));
-        match cleaned {
+        match result {
             Ok(image) => {
-                self.signature_draft.image = Some(image);
+                let cleaned = image.remove_white_background(245, 35).ok();
+                self.signature_draft.remove_white = cleaned.is_some();
+                self.signature_draft.image_original = Some(image.clone());
+                self.signature_draft.image = Some(cleaned.unwrap_or(image));
                 self.toast = None;
             }
             Err(e) => self.notify_fmt("Couldn't import the signature image: {e}", &[("e", &e)]),

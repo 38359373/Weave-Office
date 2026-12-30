@@ -459,10 +459,29 @@ fn step_preview(range: &PageRange, shown: usize, count: usize, forward: bool) ->
 pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: MarkKind) -> (bool, bool) {
     let Some((i, id)) = app.active_ids() else { return (false, true) };
     let current = app.views[i].current;
+    let epoch = app.dialog_epoch();
     let Some(doc) = app.session.get(id) else { return (false, true) };
     let count = doc.info.pages.len();
     let units = app.units;
     let d = &mut app.marks_draft;
+    if kind == MarkKind::Watermark
+        && let Some(dialog) = &mut app.host_watermark_dialog
+    {
+        use crate::marks::Action;
+        return match dialog(ui, d, doc, current, epoch) {
+            Action::Idle => (false, false),
+            Action::Cancel => (false, true),
+            Action::Apply => (true, false),
+            Action::Browse => {
+                pick_source(app);
+                (false, false)
+            }
+            Action::Remove => {
+                let success = app.apply_edit(Edit::RemoveMarks { kind });
+                (false, success)
+            }
+        };
+    }
     let mut browse = false;
     let verb = if d.replace { tl!("Update") } else { tl!("Add") };
     let title = match kind {
@@ -560,7 +579,12 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
                     ui.add_enabled_ui(!d.use_file, |ui| {
                         ui.label(tl!("Text"));
                         ui.add(
-                            crate::widgets::block(&mut d.wm.text).desired_rows(2).desired_width(320.0).hint_text("CONFIDENTIAL").id_salt("wm-text"),
+                            crate::widgets::block(&mut d.wm.text)
+                                .char_limit(4096)
+                                .desired_rows(2)
+                                .desired_width(320.0)
+                                .hint_text("CONFIDENTIAL")
+                                .id_salt("wm-text"),
                         );
                     });
                     ui.horizontal(|ui| {
@@ -774,24 +798,38 @@ pub(crate) fn body(ui: &mut egui::Ui, app: &mut PdfCraftApp, t: &Tokens, kind: M
             cancel = true;
         }
     });
-    // Browse…: the picker answers on a later frame, into the draft.
-    #[cfg(not(target_arch = "wasm32"))]
     if browse {
+        pick_source(app);
+    }
+    (apply, cancel)
+}
+
+fn pick_source(app: &mut PdfCraftApp) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
         let dialog = crate::file_dialog::FileDialog::new()
             .add_filter(tl!("PDF or image"), &["pdf", "png", "jpg", "jpeg", "tif", "tiff", "gif", "bmp", "jp2", "j2k", "jpx"]);
         let epoch = app.dialog_epoch();
         app.ask_one(crate::pickers::Ask::File(dialog), None, move |app, p| {
-            // Only into the dialog that asked: not one closed meanwhile, or opened again since.
             if app.dialog_epoch() != epoch {
                 return;
             }
-            app.marks_draft.file =
-                std::fs::read(&p).ok().map(|b| (p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), std::sync::Arc::new(b)));
+            use std::io::Read;
+            const MAX_BYTES: u64 = 64 << 20;
+            let mut data = Vec::new();
+            match std::fs::File::open(&p).and_then(|f| f.take(MAX_BYTES + 1).read_to_end(&mut data)) {
+                Ok(n) if n as u64 > MAX_BYTES => app.notify_tr("Choose an image or PDF under 64 MB"),
+                Ok(_) => {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    app.marks_draft.file = Some((name, std::sync::Arc::new(data)));
+                    app.marks_draft.file_page = 1;
+                }
+                Err(e) => app.notify(e.to_string()),
+            }
         });
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = browse;
-    (apply, cancel)
+    let _ = app;
 }
 
 /// The first character of the dialog's text that applying would refuse (the standard fonts can't

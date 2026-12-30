@@ -124,6 +124,7 @@ fn dialogs(app: &mut PdfCraftApp, ctx: &egui::Context) {
     let mut req = Pending::default();
     let modal = widgets::show_modal(ctx, "dialog", |ui| {
         ui.set_width(match dialog {
+            Dialog::Signature => (ctx.content_rect().width() - 72.).clamp(246., 560.),
             Dialog::Properties(_) => 640.0,
             Dialog::Print => 820.0,
             Dialog::FieldProps | Dialog::BulkFieldProps => 600.0,
@@ -401,7 +402,9 @@ fn dialog_body(ui: &mut egui::Ui, app: &mut PdfCraftApp, dialog: Dialog, req: &m
             return false;
         }
         Dialog::Marks(kind) => {
-            ui.set_width(720.0);
+            if kind != pdfcraft_engine::MarkKind::Watermark || app.host_watermark_dialog.is_none() {
+                ui.set_width(720.0);
+            }
             let (go, cancel) = crate::marks_ui::body(ui, app, &t, kind);
             req.apply = go;
             req.marks_now = req.apply;
@@ -1330,11 +1333,46 @@ fn dialog_signature(ui: &mut egui::Ui, app: &mut PdfCraftApp, req: &mut Pending)
             app.initials = d.saved();
             crate::fill_sign::FillTool::Initials
         } else {
-            app.signature = d.saved();
+            let next = d.saved();
+            app.placement_signature = next.clone();
+            if !d.personal {
+                app.signature = next;
+            } else if d.keep
+                && let Some(next) = next
+            {
+                // Commit only after Apply. If another tab changed the gallery, never
+                // replace a different saved signature by its old list position.
+                if let Some(old) = d.original.as_ref() {
+                    if let Some(slot) = app.signature.iter_mut().chain(app.other_signatures.iter_mut()).find(|s| *s == old) {
+                        *slot = next;
+                    } else {
+                        app.notify_tr("The signature library changed. Please select the signature again.");
+                        app.placement_signature = None;
+                        req.close = true;
+                        return false;
+                    }
+                } else if app.signature.as_ref() != Some(&next)
+                    && let Some(old) = app.signature.replace(next)
+                {
+                    app.other_signatures.insert(0, old);
+                }
+                let mut seen = Vec::new();
+                app.other_signatures.retain(|s| {
+                    if app.signature.as_ref() == Some(s) || seen.contains(s) {
+                        return false;
+                    }
+                    seen.push(s.clone());
+                    true
+                });
+            }
             crate::fill_sign::FillTool::Signature
         };
         app.quick_tool = crate::QuickTool::Fill(tool);
-        app.toast = None;
+        if app.hosted {
+            app.notify_tr("Click on the page to place the signature. Esc cancels.");
+        } else {
+            app.toast = None;
+        }
     }
     req.close = req.apply || cancel;
     false
@@ -1836,6 +1874,24 @@ fn finish_close(app: &mut PdfCraftApp, dialog: Dialog, modal_closed: bool, req: 
     // Protect / Remove security replace the Properties dialog.
     let replaces = req.link_command.is_some_and(|c| c.starts_with("protect.")) || req.open_revision.is_some();
     if modal_closed || req.close || replaces {
+        match dialog {
+            Dialog::Signature => {
+                app.signature_draft = Default::default();
+                app.signature_preview = None;
+                app.signature_photo = None;
+                if !req.apply
+                    && matches!(app.quick_tool, crate::QuickTool::Fill(crate::fill_sign::FillTool::Signature | crate::fill_sign::FillTool::Initials))
+                {
+                    app.placement_signature = None;
+                    app.quick_tool = crate::QuickTool::Select;
+                }
+            }
+            Dialog::CreateStamp if !req.stamp_now => {
+                app.stamp_draft = Default::default();
+                app.stamp_previews.clear();
+            }
+            _ => {}
+        }
         app.dialog = None;
         app.props_draft = None;
         app.view_draft = None;

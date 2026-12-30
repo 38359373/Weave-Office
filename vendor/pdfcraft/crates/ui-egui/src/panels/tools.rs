@@ -6,6 +6,16 @@ use super::{
 
 const COLLAPSED_TOOLS: usize = 14;
 
+const fn hosted_export(label: &'static str, icon: &'static str, command: &'static str) -> catalog::ToolItem {
+    catalog::ToolItem { label, icon, command, availability: Availability::Ready, actions: &[] }
+}
+
+const HOST_EXPORTS: &[catalog::ToolItem] = &[
+    hosted_export("Markdown (.md)", "file-text", "export.markdown"),
+    hosted_export("Combine into one image", "image", "export.long_image"),
+    hosted_export("Separate PDF for each page", "file-text", "export.page_pdfs"),
+];
+
 fn hue(g: &ToolGroup) -> Color32 {
     Color32::from_rgb(g.hue[0], g.hue[1], g.hue[2])
 }
@@ -78,6 +88,9 @@ fn all_tools(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens) {
         ui.add_space(2.0);
         let shown = if app.all_tools_expanded { TOOL_GROUPS.len() } else { COLLAPSED_TOOLS.min(TOOL_GROUPS.len()) };
         for g in &TOOL_GROUPS[..shown] {
+            if app.hosted && matches!(g.availability, Availability::Planned(_)) {
+                continue;
+            }
             if tool_row(ui, t, g).clicked() {
                 app.select_tool(g.id);
             }
@@ -211,9 +224,29 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
     let list_h = if footer { (ui.available_height() - 52.0).max(80.0) } else { ui.available_height() };
     egui::ScrollArea::vertical().auto_shrink([false, false]).max_height(list_h).show(ui, |ui| {
         ui.add_space(2.0);
+        if g.id == "fill_sign" {
+            widgets::section_title(ui, tl!("Sign yourself"));
+            if let Some(cmd) = crate::fill_sign::signature_entries(ui, app, t) {
+                run = Some(cmd);
+            }
+        }
         for s in g.sections {
             widgets::section_title(ui, tl!(s.title));
-            for item in s.items {
+            let extra = if app.hosted && g.id == "export" { HOST_EXPORTS } else { &[] };
+            for item in s.items.iter().chain(extra) {
+                let mut item = *item;
+                if app.hosted {
+                    if item.command == "export.xlsx" {
+                        item.availability = Availability::Ready;
+                    }
+                    if item.command == "export.image" {
+                        item.label = "Page images (PNG, JPG, TIFF)";
+                    }
+                    if matches!(item.availability, Availability::Planned(_)) {
+                        continue;
+                    }
+                }
+                let item = &item;
                 if g.id == "fill_sign" && (item.command.starts_with("sign.fill.signature") || item.command.starts_with("sign.fill.initials")) {
                     continue;
                 }
@@ -238,12 +271,15 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
                 };
                 let font = theme::semibold(9.5);
                 let chip_label = tl!(chip).to_string();
-                let w = crate::widgets::text_width(ui, &chip_label, &font);
+                let show_tag = !app.hosted || !ready;
+                let w = if show_tag { crate::widgets::text_width(ui, &chip_label, &font) } else { 0. };
                 let r = Rect::from_center_size(body.right_center() - vec2(w / 2.0 + 10.0, 0.0), vec2(w + 10.0, 16.0));
                 row_label(ui, tl!(item.label), theme::regular(13.0), fg, body.left_center() + vec2(34.0, 0.0), r.left() - body.left() - 42.0);
-                ui.painter().rect_filled(r, CornerRadius::same(4), fill);
-                ui.painter().text(r.center(), Align2::CENTER_CENTER, chip_label, font, cfg);
-                let resp = theme::hand(resp).on_hover_text(format!("{} — {}", tl!(item.label), item.command));
+                if show_tag {
+                    ui.painter().rect_filled(r, CornerRadius::same(4), fill);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, chip_label, font, cfg);
+                }
+                let resp = theme::hand(resp).on_hover_text(tl!(item.label));
                 // An entry with further commands opens a menu; its caret goes before the chip.
                 if item.actions.is_empty() {
                     if resp.clicked() {
@@ -252,12 +288,6 @@ fn tool_detail(app: &mut PdfCraftApp, ui: &mut egui::Ui, t: &Tokens, g: &'static
                 } else if let Some(cmd) = actions_menu(app, ui, &resp, item, r.left_center() - vec2(10.0, 0.0), fg) {
                     run = Some(cmd);
                 }
-            }
-        }
-        if g.id == "fill_sign" {
-            widgets::section_title(ui, tl!("Sign yourself"));
-            if let Some(cmd) = crate::fill_sign::signature_entries(ui, app, t) {
-                run = Some(cmd);
             }
         }
     });

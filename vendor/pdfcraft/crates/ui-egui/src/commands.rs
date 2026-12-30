@@ -691,7 +691,10 @@ impl PdfCraftApp {
                     &[("tool", &crate::i18n::in_sentence(tl!(tool.label())))],
                 );
             }
-            "sign.fill.signature.remove" => self.signature = None,
+            "sign.fill.signature.remove" => {
+                self.signature = if self.other_signatures.is_empty() { None } else { Some(self.other_signatures.remove(0)) };
+                self.quick_tool = crate::QuickTool::Select;
+            }
             "sign.fill.initials.remove" => self.initials = None,
             "sign.fill.signature.change" | "sign.fill.initials.change" => {
                 let initials = id == "sign.fill.initials.change";
@@ -704,10 +707,11 @@ impl PdfCraftApp {
             }
             fill if crate::fill_sign::FillTool::from_command(fill).is_some() => {
                 let Some(tool) = crate::fill_sign::FillTool::from_command(fill) else { return Some(false) };
+                self.placement_signature = None;
                 self.quick_tool = crate::QuickTool::Fill(tool);
                 let initials = tool == crate::fill_sign::FillTool::Initials;
                 if (tool == crate::fill_sign::FillTool::Signature && self.signature.is_none()) || (initials && self.initials.is_none()) {
-                    self.signature_draft = crate::fill_sign::SigDraft::new(initials, &self.comment_prefs.author);
+                    self.signature_draft = crate::fill_sign::SigDraft::new(initials, if self.hosted { "" } else { &self.comment_prefs.author });
                     self.dialog = Some(Dialog::Signature);
                 }
             }
@@ -803,7 +807,27 @@ impl PdfCraftApp {
         // Buttons also own keyboard focus for Tab/Enter activation, but they must not
         // suppress document shortcuts. Text editors retain their own undo/redo handling.
         let typing = ctx.text_edit_focused();
-        let mut specs: Vec<&CommandSpec> = COMMANDS.iter().filter(|c| c.shortcut.is_some()).collect();
+        // The Office shell handles file/window shortcuts. Only dispatch local
+        // commands here. The canvas already handles its zoom, find and page keys.
+        let mut specs: Vec<&CommandSpec> = COMMANDS
+            .iter()
+            .filter(|c| {
+                c.shortcut.is_some()
+                    && (!self.hosted
+                        || matches!(
+                            c.id,
+                            "edit.undo"
+                                | "edit.redo"
+                                | "edit.advanced_search"
+                                | "file.properties"
+                                | "bookmark.add"
+                                | "view.fit_visible"
+                                | "view.focus_page_input"
+                                | "view.previous_view"
+                                | "view.next_view"
+                        ))
+            })
+            .collect();
         specs.sort_by_key(|c| std::cmp::Reverse(c.shortcut.map(|s| s.modifier_count()).unwrap_or(0)));
         for spec in specs {
             let Some(s) = spec.shortcut else { continue };

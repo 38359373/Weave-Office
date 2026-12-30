@@ -188,6 +188,14 @@ pub(crate) fn bounded_outline(font: &FontRef, gid: GlyphId, width: f64) -> Resul
     Ok(GlyphOutline { contours: pen.contours, width, bbox })
 }
 
+/// Approved CJK faces share the bounded outline path used for PDF text edits.
+fn cjk_signature_glyph(c: char) -> Option<GlyphOutline> {
+    if !matches!(u32::from(c), 0x2e80..=0x312f | 0x3400..=0x9fff | 0xf900..=0xfaff | 0xff01..=0xffef | 0x20000..=0x323af) {
+        return None;
+    }
+    crate::ui_cjk_fonts(true).into_iter().find_map(|face| japanese_glyph_from(face, c).ok())
+}
+
 /// The first character of `text` (other than white space) that neither the script font of typed
 /// signatures nor its Inter fallback has a glyph for: [`script_outline`] would leave it out.
 /// `None` when they can draw all of them.
@@ -196,7 +204,12 @@ pub fn script_missing(text: &str) -> Option<char> {
     let charmap = font.charmap();
     let fallback = FontRef::new(INTER_REGULAR).ok();
     let fallback_map = fallback.as_ref().map(|f| f.charmap());
-    text.chars().find(|c| !c.is_whitespace() && charmap.map(*c).is_none() && fallback_map.as_ref().and_then(|m| m.map(*c)).is_none())
+    text.chars().find(|c| {
+        !c.is_whitespace()
+            && charmap.map(*c).is_none()
+            && fallback_map.as_ref().and_then(|m| m.map(*c)).is_none()
+            && cjk_signature_glyph(*c).is_none()
+    })
 }
 
 /// The outlines of `text` in the script font. Characters it lacks (Cyrillic, Greek, …) are drawn
@@ -246,6 +259,14 @@ pub fn script_outline(text: &str) -> ScriptOutline {
                 pen.close();
             }
             pen.dx += adv.advance_width(gid).unwrap_or(0.0) as f64 * em;
+        } else if let Some(glyph) = cjk_signature_glyph(ch) {
+            for contour in glyph.contours {
+                for [x, y] in contour {
+                    pen.push([pen.dx + x, y]);
+                }
+                pen.close();
+            }
+            pen.dx += glyph.width;
         }
     }
     pen.close();
@@ -297,10 +318,13 @@ mod tests {
     fn missing_script_glyphs_are_named() {
         assert_eq!(super::script_missing("Ada Lovelace-King"), None);
         assert_eq!(super::script_missing("Zoë Ñúñez"), None);
-        assert_eq!(super::script_missing("Ada 张三"), Some('张'));
+        if !crate::document_chinese_fonts().is_empty() {
+            assert_eq!(super::script_missing("Ada 张三"), None);
+            assert!(super::script_outline("张三").contours.len() > super::script_outline("张").contours.len());
+        }
         // Cyrillic and Greek come from the Inter fallback (#963), so they aren't missing.
         assert_eq!(super::script_missing("Саша Дермановић Νίκος"), None);
-        assert_eq!(super::script_missing("Саша 张"), Some('张'));
+        assert_eq!(super::script_missing("Саша 🦀"), Some('🦀'));
         assert_eq!(super::script_missing(" \t"), None);
     }
 

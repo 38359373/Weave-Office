@@ -25,6 +25,7 @@ mod composer;
 mod geometry;
 mod input;
 mod menu;
+pub(crate) use menu::swatch;
 mod paint;
 mod state;
 

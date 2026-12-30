@@ -208,14 +208,9 @@ pub(super) fn scan_tab(
     preview: &mut Option<(SavedSig, egui::TextureHandle)>,
     photo_texture: &mut Option<(u64, egui::TextureHandle)>,
 ) -> bool {
-    ui.label(
-        egui::RichText::new(tl!(
-            "Sign a sheet of white paper and take a photo of it in bright, even light (use the flash). Choose the photo or drop it here: PdfCraft finds the signature and removes the paper."
-        ))
-        .color(t.text_muted),
-    );
+    ui.label(egui::RichText::new(tl!("Choose or drop a photo. Adjust the frame around the signature on white paper.")).color(t.text_muted));
     let mut browse = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         browse = crate::widgets::ghost_button(ui, "camera", tl!("Choose photo…")).clicked();
         if let Some(scan) = d.scan.as_mut() {
             ui.add_space(8.0);
@@ -227,7 +222,9 @@ pub(super) fn scan_tab(
             }
         }
     });
-    let (area, resp) = ui.allocate_exact_size(vec2(460.0, 230.0), Sense::drag());
+    let width = ui.available_width().max(128.);
+    let height = (ui.ctx().content_rect().height() - 518.).clamp(100., 230.);
+    let (area, resp) = ui.allocate_exact_size(vec2(width, height), Sense::drag());
     let painter = ui.painter_at(area);
     painter.rect_filled(area, CornerRadius::same(6), t.pasteboard);
     painter.rect_stroke(area, CornerRadius::same(6), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
@@ -344,7 +341,7 @@ pub(super) fn scan_tab(
     }
 
     ui.add_space(6.0);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         let l = ui.label(tl!("Ink sensitivity"));
         let slider = ui.add(egui::Slider::new(&mut scan.sensitivity, 0..=100)).labelled_by(l.id);
         if slider.changed() {
@@ -356,7 +353,7 @@ pub(super) fn scan_tab(
         }
     });
     ui.add_space(4.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(460.0, 110.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 110.0), Sense::hover());
     ui.painter().rect_filled(rect, CornerRadius::same(6), Color32::WHITE);
     ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
     if let Some(image) = &d.image {

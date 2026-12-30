@@ -1026,6 +1026,7 @@ pub fn tools() -> Vec<ToolDef> {
                     "opacity": { "type": "number", "minimum": 0, "maximum": 1 },
                     "rotation": { "type": "number" },
                     "behind": { "type": "boolean" },
+                    "tiled": { "type": "boolean", "description": "Repeat in a grid of 12 cells, with scale and offset relative to each cell." },
                     "offset_x": { "type": "number", "description": "Points right of the page centre (negative: left)." },
                     "offset_y": { "type": "number", "description": "Points above the page centre (negative: below)." },
                     "replace": { "type": "boolean" },

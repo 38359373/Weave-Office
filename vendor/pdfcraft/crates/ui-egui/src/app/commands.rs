@@ -3,6 +3,11 @@ use super::*;
 impl PdfCraftApp {
     /// Run a catalogue command. Commands that aren't implemented yet say which milestone ships them.
     pub fn run_command(&mut self, command: &str) {
+        // An embedding suite may implement more formats than the standalone catalog.
+        if self.hosted && Self::is_host_command(command) {
+            self.execute(command);
+            return;
+        }
         if let Some(spec) = pdfcraft_engine::commands::command(command) {
             use pdfcraft_engine::commands::Needs;
             // A tool that needs a document, chosen with none open, asks for the file and then
