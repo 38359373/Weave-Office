@@ -120,6 +120,7 @@ impl RichApp {
             .and_then(Path::parent)
             .map(Path::to_path_buf);
         self.images.set_base(base);
+        self.cache.page = None;
     }
 
     /// Reach the host's clipboard for rich copy and paste.
@@ -168,6 +169,10 @@ impl RichApp {
 
     pub fn bytes(&self) -> Result<Vec<u8>, String> {
         self.source.bytes()
+    }
+
+    pub fn recovery_bytes(&self) -> Vec<u8> {
+        self.source.recovery_bytes()
     }
 
     pub fn save(&mut self, path: &Path) -> Result<(), String> {

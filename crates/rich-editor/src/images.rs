@@ -5,8 +5,10 @@ use egui::{ColorImage, TextureHandle, Vec2, vec2};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Pictures wider than this are scaled down for display.
+/// Bound both dimensions before uploading a texture.
 const MAX_TEXTURE: u32 = 2048;
+const MAX_BYTES: u64 = 32 << 20;
+const MAX_DECODED: u64 = 128 << 20;
 
 enum Entry {
     Missing,
@@ -36,12 +38,26 @@ impl Images {
         let Some(bytes) = self.bytes(src) else {
             return Entry::Missing;
         };
-        let Ok(decoded) = image::load_from_memory(&bytes) else {
+        let Ok(mut reader) =
+            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+        else {
+            return Entry::Missing;
+        };
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(MAX_DECODED);
+        limits.max_image_width = Some(32768);
+        limits.max_image_height = Some(32768);
+        reader.limits(limits);
+        let Ok(decoded) = reader.decode() else {
             return Entry::Missing;
         };
         let size = vec2(decoded.width() as f32, decoded.height() as f32);
-        let decoded = if decoded.width() > MAX_TEXTURE {
-            decoded.resize(MAX_TEXTURE, u32::MAX, image::imageops::FilterType::Triangle)
+        let decoded = if decoded.width().max(decoded.height()) > MAX_TEXTURE {
+            decoded.resize(
+                MAX_TEXTURE,
+                MAX_TEXTURE,
+                image::imageops::FilterType::Triangle,
+            )
         } else {
             decoded
         };
@@ -60,29 +76,69 @@ impl Images {
     /// The bytes a `src` names, if they are local.
     pub fn bytes(&self, src: &str) -> Option<Vec<u8>> {
         let src = src.trim();
-        let lower = src.to_ascii_lowercase();
-        if let Some(rest) = lower.strip_prefix("data:") {
+        if src
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+        {
+            let rest = &src[5..];
             let comma = rest.find(',')?;
             let meta = &rest[..comma];
             let payload = &src[5 + comma + 1..];
-            return if meta.ends_with(";base64") {
-                base64_decode(payload)
+            let bytes = if meta.to_ascii_lowercase().ends_with(";base64") {
+                if payload.len() as u64 > MAX_BYTES * 4 / 3 + 4 {
+                    return None;
+                }
+                base64_decode(payload)?
             } else {
-                Some(percent_decode(payload).into_bytes())
+                // A percent-escaped image contains arbitrary binary, not UTF-8.
+                if payload.len() as u64 > MAX_BYTES * 3 {
+                    return None;
+                }
+                percent_decode(payload)?
             };
+            return (bytes.len() as u64 <= MAX_BYTES).then_some(bytes);
         }
-        if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("//")
-        {
+        if src.starts_with("//") || src.contains("://") && !src.starts_with("file://") {
             return None;
         }
         let path = src.strip_prefix("file://").unwrap_or(src);
-        let path = percent_decode(path.split(['?', '#']).next().unwrap_or(path));
+        let path = String::from_utf8(percent_decode(
+            path.split(['?', '#']).next().unwrap_or(path),
+        )?)
+        .ok()?;
         let path = Path::new(&path);
         let path = match (&self.base, path.is_absolute()) {
             (Some(base), false) => base.join(path),
             _ => path.to_path_buf(),
         };
-        std::fs::read(path).ok()
+        use std::io::Read;
+        let meta = std::fs::metadata(&path).ok()?;
+        if !meta.is_file() || meta.len() > MAX_BYTES {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
+    }
+
+    /// Drop textures and cached data URLs that no longer appear in the document.
+    pub(crate) fn retain_page(&mut self, page: &crate::layout::Page) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let used: std::collections::HashSet<_> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                crate::layout::Item::Image { src, .. } => Some(src.as_str()),
+                _ => None,
+            })
+            .collect();
+        self.entries.retain(|src, _| used.contains(src.as_str()));
     }
 
     /// The texture for `src`, uploading it on first use.
@@ -146,13 +202,15 @@ pub fn base64_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn percent_decode(text: &str) -> String {
+fn percent_decode(text: &str) -> Option<Vec<u8>> {
     let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
+    let mut out = Vec::with_capacity(bytes.len().min(MAX_BYTES as usize));
     let mut i = 0;
     while i < bytes.len() {
+        if out.len() == MAX_BYTES as usize {
+            return None;
+        }
         if bytes[i] == b'%'
-            && i + 2 < bytes.len() + 1
             && let Some(hex) = text.get(i + 1..i + 3)
             && let Ok(byte) = u8::from_str_radix(hex, 16)
         {
@@ -163,7 +221,7 @@ fn percent_decode(text: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+    Some(out)
 }
 
 #[cfg(test)]
@@ -182,6 +240,10 @@ mod tests {
         let images = Images::default();
         assert_eq!(images.bytes("data:text/plain,a%20b").unwrap(), b"a b");
         assert_eq!(images.bytes("data:image/png;base64,aGk=").unwrap(), b"hi");
+        assert_eq!(
+            images.bytes("data:image/png,%89PNG%0D%0A%1a%0a").unwrap(),
+            b"\x89PNG\r\n\x1a\n"
+        );
         assert_eq!(images.bytes("https://example.com/a.png"), None);
         let dir = tempfile_dir();
         std::fs::write(dir.join("图 1.png"), b"x").unwrap();
@@ -189,7 +251,31 @@ mod tests {
         images.set_base(Some(dir.clone()));
         assert_eq!(images.bytes("图%201.png").unwrap(), b"x");
         assert_eq!(images.bytes("./图 1.png?v=2").unwrap(), b"x");
+        std::fs::File::create(dir.join("large.png"))
+            .unwrap()
+            .set_len(MAX_BYTES + 1)
+            .unwrap();
+        assert!(images.bytes("large.png").is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tall_image_uses_a_bounded_texture_but_keeps_layout_size() {
+        let mut png = Vec::new();
+        image::RgbaImage::new(4, 4096)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let src = format!("data:image/png;base64,{}", encode(&png));
+        let Entry::Decoded {
+            size,
+            image: Some(image),
+            ..
+        } = Images::default().load(&src)
+        else {
+            panic!("missing PNG");
+        };
+        assert_eq!(size, vec2(4.0, 4096.0));
+        assert_eq!(image.size, [2, 2048]);
     }
 
     #[test]

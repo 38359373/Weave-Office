@@ -125,6 +125,7 @@ fn ensure_page(app: &mut RichApp, ctx: &egui::Context, width: f32) {
     if stale && let Some(doc) = &app.cache.doc {
         let families = families(ctx);
         let page = layout::layout(doc, width, ctx, &families, &mut app.images);
+        app.images.retain_page(&page);
         app.cache.characters = page
             .items
             .iter()
