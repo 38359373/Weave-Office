@@ -57,6 +57,9 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "上一个" => "Previous",
         "下一个" => "Next",
         "关闭" => "Close",
+        "替换后文本过大，未做修改" => {
+            "Replacement would exceed the text size limit. No changes made."
+        }
         "无结果" => "No results",
         "行号:" => "Line:",
         "跳转" => "Go",
@@ -87,6 +90,11 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "未命名" => "Untitled",
         "文件过多，只列出前 5000 项" => "Too many files; showing the first 5000",
         "在文件夹中搜索" => "Search in folder",
+        "正在读取笔记…" => "Reading notes…",
+        "读取失败，请刷新重试" => "Could not read notes. Refresh to retry.",
+        "正在搜索…" => "Searching…",
+        "文件过多，搜索范围有限" => "Folder limit reached. Some files were skipped.",
+        "搜索失败，按回车重试" => "Search failed. Press Enter to retry.",
         "没有结果" => "No results",
         "{files} 个文件中有 {hits} 处结果" => "{hits} results in {files} files",
         "结果过多，只显示前 2000 处" => "Too many results; showing the first 2000",

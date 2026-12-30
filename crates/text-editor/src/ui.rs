@@ -26,8 +26,8 @@ pub struct Cache {
     valid: bool,
     tokens: Vec<(Range<usize>, Token)>,
     parsed: Option<Parsed>,
-    /// `(byte, char)` index of every line start, for byte → char conversions.
-    line_starts: Vec<(usize, usize)>,
+    /// Sparse (byte, char) checkpoints also bound conversion costs on long lines.
+    offsets: Vec<(usize, usize)>,
     composing: bool,
 }
 
@@ -51,25 +51,35 @@ impl Cache {
                 }
             }
         }
-        self.line_starts.clear();
-        self.line_starts.push((0, 0));
+        self.offsets.clear();
+        self.offsets.push((0, 0));
         let mut chars = 0;
         let mut last = 0;
-        for (i, _) in text.match_indices('\n') {
-            chars += text[last..=i].chars().count();
-            last = i + 1;
-            self.line_starts.push((i + 1, chars));
+        for at in (512..text.len()).step_by(512) {
+            let end = text.ceil_char_boundary(at);
+            chars += text[last..end].chars().count();
+            last = end;
+            self.offsets.push((last, chars));
         }
+    }
+
+    fn byte_at(&self, at: usize) -> usize {
+        let index = self
+            .offsets
+            .partition_point(|(_, ch)| *ch <= at)
+            .saturating_sub(1);
+        let (byte, ch) = self.offsets.get(index).copied().unwrap_or_default();
+        byte + byte_of_char(&self.source[byte..], at - ch)
     }
 
     /// Character index of byte `at` in the cached text.
     fn char_at(&self, at: usize) -> usize {
         let at = at.min(self.source.len());
-        let line = self
-            .line_starts
+        let index = self
+            .offsets
             .partition_point(|(byte, _)| *byte <= at)
             .saturating_sub(1);
-        let (byte, char) = self.line_starts.get(line).copied().unwrap_or((0, 0));
+        let (byte, char) = self.offsets.get(index).copied().unwrap_or((0, 0));
         let mut end = at;
         while !self.source.is_char_boundary(end) {
             end -= 1;
@@ -574,7 +584,11 @@ fn command_bar(app: &mut TextApp, ui: &mut Ui) {
                 .response;
             let c = pos2(response.rect.right() - 9.0, response.rect.center().y + 1.0);
             ui.painter().add(Shape::convex_polygon(
-                vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.0)],
+                vec![
+                    c + vec2(-3.5, -2.0),
+                    c + vec2(3.5, -2.0),
+                    c + vec2(0.0, 2.0),
+                ],
                 ui.visuals().weak_text_color(),
                 Stroke::NONE,
             ));
@@ -1057,6 +1071,9 @@ fn current_heading(app: &TextApp) -> u8 {
 
 fn find_bar(app: &mut TextApp, ui: &mut Ui) {
     let focus = std::mem::take(&mut app.find.focus);
+    if focus {
+        app.focus_text = false;
+    }
     let mut close = false;
     if let Some(mut line) = app.find.goto.take() {
         ui.horizontal(|ui| {
@@ -1102,7 +1119,15 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         if focus {
             response.request_focus();
         }
-        if response.changed() {
+        let changed_case = ui
+            .toggle_value(&mut app.find.match_case, "Aa")
+            .on_hover_text(tr(app, "区分大小写"))
+            .changed();
+        let changed_word = ui
+            .toggle_value(&mut app.find.whole_word, "ab|")
+            .on_hover_text(tr(app, "全词匹配"))
+            .changed();
+        if response.changed() || changed_case || changed_word {
             // Search as you type, from where the selection starts.
             let start = app.selection().range().start;
             app.select(Selection::caret(start));
@@ -1112,10 +1137,6 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
             step = Some(!ui.input(|i| i.modifiers.shift));
             response.request_focus();
         }
-        ui.toggle_value(&mut app.find.match_case, "Aa")
-            .on_hover_text(tr(app, "区分大小写"));
-        ui.toggle_value(&mut app.find.whole_word, "ab|")
-            .on_hover_text(tr(app, "全词匹配"));
         app.refresh_matches();
         let count = app.find.matches.len();
         let label = if app.find.query.is_empty() {
@@ -1123,7 +1144,8 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         } else if count == 0 {
             tr(app, "无结果").to_owned()
         } else {
-            format!("{}/{count}", app.find.current.map_or(0, |c| c + 1))
+            let suffix = if app.find.truncated { "+" } else { "" };
+            format!("{}/{count}{suffix}", app.find.current.map_or(0, |c| c + 1))
         };
         ui.weak(label);
         if tool(ui, "↑", tr(app, "上一个")) {
@@ -1133,7 +1155,7 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
             step = Some(true);
         }
         if !app.find.replace && tool(ui, tr(app, "替换"), tr(app, "替换")) {
-            app.find.replace = true;
+            app.begin_replace();
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if tool(ui, "✕", tr(app, "关闭")) {
@@ -1170,8 +1192,14 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         app.replace_current();
     }
     if replace_all {
-        let count = app.replace_all();
-        app.notice = Some(tr(app, "已替换 {count} 处").replace("{count}", &count.to_string()));
+        app.notice = Some(match app.replace_all() {
+            Ok(count) => tr(app, "已替换 {count} 处").replace("{count}", &count.to_string()),
+            Err(error) => error.to_owned(),
+        });
+    }
+    if replace_one || replace_all {
+        // Enter in the replacement field should keep replacing, never type a newline.
+        app.focus_text = false;
     }
     if close {
         app.find.open = false;
@@ -1227,6 +1255,7 @@ fn status_bar(app: &mut TextApp, ui: &mut Ui) {
                     ("UTF-8", "utf-8", false),
                     ("UTF-8 BOM", "utf-8", true),
                     ("UTF-16 LE", "utf-16le", true),
+                    ("UTF-16 BE", "utf-16be", true),
                     ("GBK", "gbk", false),
                     ("GB18030", "gb18030", false),
                     ("Big5", "big5", false),
@@ -1451,9 +1480,8 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                                     View::Live => Reveal::Lines(reveal_lines),
                                 };
                                 let mut job = layout::markdown_job(text, parsed, reveal, &style);
-                                rendered_tables = crate::tables::prepare(
-                                    ui, &mut job, parsed, reveal, &style,
-                                );
+                                rendered_tables =
+                                    crate::tables::prepare(ui, &mut job, parsed, reveal, &style);
                                 job
                             }
                             _ => layout::code_job(text, &cache.tokens, &style),
@@ -1529,7 +1557,25 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                 .current
                 .and_then(|c| app.find.matches.get(c))
                 .cloned();
-            for m in app.find.matches.iter().take(5000) {
+            // Skip offscreen matches before asking the galley for their geometry.
+            // Include a partially clipped row and any match crossing the viewport.
+            let first = cache.byte_at(
+                galley
+                    .cursor_from_pos(clip.left_top() - origin - vec2(0.0, 1.0))
+                    .index
+                    .0,
+            );
+            let last = cache.byte_at(
+                galley
+                    .cursor_from_pos(clip.right_bottom() - origin + vec2(0.0, 1.0))
+                    .index
+                    .0,
+            );
+            let skip = app.find.matches.partition_point(|m| m.end <= first);
+            for m in app.find.matches[skip..]
+                .iter()
+                .take_while(|m| m.start <= last)
+            {
                 let start = rect_of(m.start);
                 if start.bottom() < clip.top() || start.top() > clip.bottom() {
                     continue;
@@ -1686,9 +1732,9 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                     && !command
                 {
                     let mut state = output.state.clone();
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                        cache.cursor(byte),
-                    )));
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(cache.cursor(byte))));
                     state.store(&ctx, text_id);
                     output.response.request_focus();
                     ctx.request_repaint();
@@ -1915,6 +1961,13 @@ mod tests {
         assert_eq!(cache.char_at(5), 3);
         assert_eq!(cache.char_at(9), 5);
         assert_eq!(cache.char_at(100), 6);
+        let text = "中文ab📝".repeat(2200);
+        cache.update(&text, Kind::PlainText, &syntax::PLAIN);
+        for (ch, (byte, _)) in text.char_indices().enumerate() {
+            assert_eq!(cache.byte_at(ch), byte);
+            assert_eq!(cache.char_at(byte), ch);
+        }
+        assert_eq!(cache.byte_at(usize::MAX), text.len());
     }
 
     #[test]

@@ -68,6 +68,30 @@ impl Default for Format {
     }
 }
 
+/// Bound the read itself, including files that grow after the metadata check.
+pub(crate) fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let failed = |e: std::io::Error| format!("无法打开 {}：{e}", path.display());
+    let metadata = std::fs::metadata(path).map_err(failed)?;
+    if !metadata.is_file() {
+        return Err(format!("请选择普通文件：{}", path.display()));
+    }
+    let too_large = || format!("文件太大，文本编辑器最多打开 {} MB", limit >> 20);
+    if metadata.len() > limit as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    std::fs::File::open(path)
+        .map_err(failed)?
+        .take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    if bytes.len() > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 /// Decode `bytes` into editor text (`\n` line endings) and the format to write it back in.
 pub fn decode(bytes: &[u8]) -> Result<(String, Format), String> {
     if bytes.len() > MAX_BYTES {
@@ -86,18 +110,19 @@ pub fn decode(bytes: &[u8]) -> Result<(String, Format), String> {
     } else {
         (sniff(bytes)?, false, bytes)
     };
-    let text = match encoding {
-        TextEncoding::Utf8 => String::from_utf8_lossy(body).into_owned(),
-        TextEncoding::Utf16Le => encoding_rs::UTF_16LE
-            .decode_without_bom_handling(body)
-            .0
-            .into_owned(),
-        TextEncoding::Utf16Be => encoding_rs::UTF_16BE
-            .decode_without_bom_handling(body)
-            .0
-            .into_owned(),
-        TextEncoding::Legacy(encoding) => encoding.decode_without_bom_handling(body).0.into_owned(),
+    // Never turn malformed input into replacement characters that a later edit would
+    // silently write over the original bytes.
+    let invalid = || format!("文件包含无效的 {} 数据，无法无损打开", encoding.label());
+    let codec = match encoding {
+        TextEncoding::Utf8 => encoding_rs::UTF_8,
+        TextEncoding::Utf16Le => encoding_rs::UTF_16LE,
+        TextEncoding::Utf16Be => encoding_rs::UTF_16BE,
+        TextEncoding::Legacy(codec) => codec,
     };
+    let text = codec
+        .decode_without_bom_handling_and_without_replacement(body)
+        .ok_or_else(invalid)?
+        .into_owned();
     let crlf = text.matches("\r\n").count();
     let lf = text.matches('\n').count();
     let line_ending = if lf == 0 {
@@ -216,7 +241,10 @@ pub fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
         .and_then(|_| temporary.as_file().sync_all())
         .map_err(|error| format!("无法写入 {}:{error}", path.display()))?;
     if let Ok(metadata) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(temporary.path(), metadata.permissions());
+        temporary
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(|error| format!("无法保留 {} 的文件权限：{error}", path.display()))?;
     }
     temporary
         .persist(path)

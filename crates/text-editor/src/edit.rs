@@ -545,64 +545,92 @@ pub fn toggle_task(text: &str, marker: usize) -> Option<Edit> {
     })
 }
 
-/// Byte ranges of every match of `query`.
-pub fn find_all(text: &str, query: &str, match_case: bool, whole_word: bool) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let boundary = |at: usize| {
-        let before = text[..at].chars().next_back();
-        before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-    };
-    let end_boundary = |at: usize| {
-        let after = text[at..].chars().next();
-        after.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-    };
-    if match_case {
-        for (i, m) in text.match_indices(query) {
-            if !whole_word || (boundary(i) && end_boundary(i + m.len())) {
-                out.push(i..i + m.len());
-            }
-            if out.len() >= 100_000 {
-                break;
-            }
+/// Shared literal search for the document and the folder sidebar. Use str's substring
+/// search and only map offsets for Unicode case conversions, without a per-character index.
+pub(crate) struct Literal {
+    needle: String,
+    fold: bool,
+}
+
+impl Literal {
+    pub(crate) fn new(query: &str, match_case: bool) -> Self {
+        let fold = !match_case && query.chars().any(|c| c.is_uppercase() || c.is_lowercase());
+        Self {
+            needle: if fold {
+                query.chars().flat_map(char::to_lowercase).collect()
+            } else {
+                query.to_owned()
+            },
+            fold,
         }
-        return out;
     }
-    // Case-insensitive: compare lowercase per char so byte offsets stay in the original text.
-    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let mut j = 0;
-        let mut k = i;
-        let mut lowered = Vec::new();
-        while j < needle.len() && k < chars.len() {
-            if lowered.is_empty() {
-                lowered = chars[k].1.to_lowercase().collect();
-                lowered.reverse();
-                k += 1;
-            }
-            if lowered.pop() != Some(needle[j]) {
-                break;
-            }
-            j += 1;
+
+    /// Visit non-overlapping ranges in source order. Returning false stops the scan.
+    pub(crate) fn visit(
+        &self,
+        text: &str,
+        whole_word: bool,
+        mut visit: impl FnMut(Range<usize>) -> bool,
+    ) {
+        if self.needle.is_empty() {
+            return;
         }
-        if j == needle.len() && lowered.is_empty() {
-            let start = chars[i].0;
-            let end = chars.get(k).map_or(text.len(), |c| c.0);
-            if !whole_word || (boundary(start) && end_boundary(end)) {
-                out.push(start..end);
-                if out.len() >= 100_000 {
-                    break;
-                }
-                i = k.max(i + 1);
+        let folded;
+        let unicode = self.fold && !text.is_ascii();
+        let haystack = if unicode {
+            folded = text
+                .chars()
+                .flat_map(char::to_lowercase)
+                .collect::<String>();
+            folded.as_str()
+        } else if self.fold {
+            folded = text.to_ascii_lowercase();
+            folded.as_str()
+        } else {
+            text
+        };
+        // Lowercase may expand a scalar or change its UTF-8 width (İ, K). A partial
+        // match inside a single expanded scalar is not a valid edit.
+        let mut source = text.chars();
+        let (mut original, mut lower) = (0, 0);
+        let mut offset = |at| {
+            if !unicode {
+                return Some(at);
+            }
+            while lower < at {
+                let c = source.next()?;
+                original += c.len_utf8();
+                lower += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+            }
+            (lower == at).then_some(original)
+        };
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        for (at, matched) in haystack.match_indices(&self.needle) {
+            let (Some(start), Some(end)) = (offset(at), offset(at + matched.len())) else {
+                continue;
+            };
+            if whole_word
+                && (text[..start].chars().next_back().is_some_and(word)
+                    || text[end..].chars().next().is_some_and(word))
+            {
                 continue;
             }
+            if !visit(start..end) {
+                break;
+            }
         }
-        i += 1;
     }
+}
+
+pub(crate) const MATCH_LIMIT: usize = 100_000;
+
+/// Bounded index for navigation and painting. Replace All streams the entire document.
+pub fn find_all(text: &str, query: &str, match_case: bool, whole_word: bool) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    Literal::new(query, match_case).visit(text, whole_word, |range| {
+        out.push(range);
+        out.len() <= MATCH_LIMIT
+    });
     out
 }
 
