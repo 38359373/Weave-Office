@@ -1,5 +1,7 @@
 # WordCraft roadmap
 
+> **Last updated** 2026-12-30 · Weave Office integration · Find keeps keyboard focus and tracks matches across edits.
+
 > **Last updated** 2026-12-30 · Weave Office integration · Legacy DOC character formatting and HTML image export in Weave Office.
 
 > **Highlight update:** 2026-10-25 · Highlight shortcut toggles the last chosen colour off when the whole selection has it; explicit colour commands remain setters (#4085). Readiness estimates unchanged.
@@ -141,6 +143,8 @@ Ranked, to beta (detail and remaining milestones in [docs/roadmap.md](docs/roadm
    (20–30 h).
 
 ## Progress log
+
+- 2026-12-30 · Weave Office · Find keeps keyboard focus and tracks matches across edits.
 
 - 2026-12-30 · Weave Office now reads DOC stylesheet font indices and mixed-script run metrics. A Word 97 file written by LibreOffice retained its Latin and East Asian fonts, character spacing, scale and vertical alignment in a DOCX export. HTML print and PDF snapshots can resolve images relative to the original document.
 
@@ -677,6 +681,8 @@ Imported Word 97–2003 `.doc`/`.dot` files now ask for a supported DOCX target 
 Footer page-table height and body wrapping are corrected. Other pagination gaps remain open.
 
 ## Revision history
+
+> 2026-12-30 · Weave Office · Find keeps keyboard focus and tracks matches across edits.
 
 > 2026-12-30 · Legacy DOC character formatting and HTML image export in Weave Office.
 

@@ -454,7 +454,8 @@ fn table_tabs_stay_clickable_when_the_tab_strip_overflows() {
         app,
     );
     h.run_steps(3);
-    let buttons = [tl!("Comments"), tl!("Editing")].map(|b| h.get_by_label(b).rect());
+    // Polish gives the Editing group and the mode button the same label.
+    let buttons = [tl!("Comments"), tl!("Editing")].map(|b| h.get_by_role_and_label(egui::accesskit::Role::Button, b).rect());
     for tab in ["Table Design", "Table Layout"] {
         let r = h.get_by_label(tl!(tab)).rect();
         assert!(r.right() <= 1280.0 && buttons.iter().all(|b| !b.intersects(r)), "{tab} {r:?} under {buttons:?}");

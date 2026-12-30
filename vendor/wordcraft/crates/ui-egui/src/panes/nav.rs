@@ -10,7 +10,7 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
     if let Some(t) = &picked {
         q = t.clone();
     }
-    let mut out = egui::TextEdit::singleline(&mut q).hint_text(tl!("Search document")).desired_width(f32::INFINITY).show(ui);
+    let mut out = egui::TextEdit::singleline(&mut q).hint_text(tl!("Search document")).return_key(None).desired_width(f32::INFINITY).show(ui);
     let r = out.response.clone();
     if focus {
         // Focused with its text selected, so typing replaces it.
@@ -19,15 +19,49 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
         out.state.cursor.set_char_range(Some(all));
         out.state.store(ui.ctx(), r.id);
     }
+    // Re-run a visible body search after edits (including Replace All and Undo).
+    // Advanced Find refreshes the ranges without moving the caret while typing.
+    let revision = app.session.rev();
+    let previous = ui.data_mut(|d| {
+        let old = d.get_temp::<u64>(qid.with("revision"));
+        d.insert_temp(qid.with("revision"), revision);
+        old
+    });
+    let mut reveal = false;
     if r.changed() || picked.is_some() {
         app.ui.nav_tab = "results".into();
         ui.data_mut(|d| d.insert_temp(qid, q.clone()));
         if !q.is_empty() {
-            let _ = app.session.run("edit.find", &json!({"text": q}));
+            if app.session.run("edit.find", &json!({"text": q})).is_err() {
+                app.session.find.results.clear();
+            }
+            reveal = !app.session.find.results.is_empty();
         } else {
             app.session.find.results.clear();
         }
+    } else if previous.is_some_and(|rev| rev != revision)
+        && !q.is_empty()
+        && q == app.session.find.query
+        && app.session.sel.focus.story == StoryRef::Body
+        && app.session.run("edit.advancedFind", &json!({"text": q})).is_err()
+    {
+        app.session.find.results.clear();
     }
+    let mut step = if r.has_focus() {
+        ui.input_mut(|i| {
+            if i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) {
+                None
+            } else if i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter) {
+                Some("edit.findPrevious")
+            } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+                Some("edit.findNext")
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         for (k, l) in [("headings", "Headings"), ("pages", "Pages"), ("results", "Results")] {
@@ -37,6 +71,27 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
         }
     });
     ui.separator();
+    if app.ui.nav_tab == "results" && !q.is_empty() {
+        let n = app.session.find.results.len();
+        ui.horizontal(|ui| {
+            for (icon, hint, command) in [("↑", tl!("Find Previous"), "edit.findPrevious"), ("↓", tl!("Find Next"), "edit.findNext")] {
+                let response = ui.add_enabled(n > 0, egui::Button::new(icon).frame(false)).on_hover_text(hint);
+                if response.clicked() {
+                    step = Some(command);
+                    r.request_focus();
+                }
+            }
+            if let Some(command) = step
+                && n > 0
+            {
+                reveal = app.run(command, json!({"text": q})).is_ok();
+            }
+            let index = app.session.find.current;
+            let selected = app.session.find.results.get(index).is_some_and(|(a, b)| *a == app.session.sel.anchor && *b == app.session.sel.focus);
+            let count = if selected { format!("{} / {n}", index + 1) } else { n.to_string() };
+            ui.label(egui::RichText::new(format!("{}  {count}", tl!("Results"))).small().weak());
+        });
+    }
     egui::ScrollArea::vertical().show(ui, |ui| match app.ui.nav_tab.as_str() {
         "pages" => {
             let l = app.session.layout();
@@ -48,9 +103,8 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
             }
         }
         "results" => {
-            let results = app.session.find.results.clone();
-            ui.label(egui::RichText::new(format!("{} results", results.len())).small().weak());
-            for (a, b) in results.iter().take(500) {
+            let mut clicked = None;
+            for (index, (a, b)) in app.session.find.results.iter().take(500).enumerate() {
                 let Some(p) = app.session.doc.para_at(a) else { continue };
                 let from = p.clamp(a.off.saturating_sub(30));
                 let to = p.clamp((b.off + 40).min(p.len()));
@@ -65,10 +119,19 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
                 job.append(hit, 0.0, egui::TextFormat { font_id: semibold(12.0), background: mark, color: ui.visuals().text_color(), ..Default::default() });
                 job.append(post, 0.0, fmt(ui.visuals().text_color()));
                 job.wrap.max_width = ui.available_width();
-                if ui.add(egui::Button::new(job).frame(false)).clicked() {
-                    let _ = app.run("select.range", json!({"anchor": a, "focus": b}));
+                let selected = *a == app.session.sel.anchor && *b == app.session.sel.focus;
+                let row = ui.add(egui::Button::new(job).frame(false).selected(selected));
+                if reveal && selected {
+                    row.scroll_to_me(None);
+                }
+                if row.clicked() {
+                    clicked = Some((index, a.clone(), b.clone()));
                 }
                 ui.separator();
+            }
+            if let Some((index, a, b)) = clicked {
+                app.session.find.current = index;
+                reveal = app.run("select.range", json!({"anchor": a, "focus": b})).is_ok();
             }
         }
         _ => {
@@ -104,6 +167,12 @@ pub(super) fn nav(app: &mut WordApp, ui: &mut Ui) {
             }
         }
     });
+    if reveal {
+        app.canvas.scroll_to_caret = true;
+        // A match is highlighted for navigation, not for formatting. A new mouse
+        // selection on the page restores the usual mini toolbar.
+        app.canvas.mini_dismissed = Some(app.session.sel.clone());
+    }
 }
 
 /// Which headings the pane shows: those under a collapsed heading (every following heading
