@@ -10,6 +10,7 @@ pub mod caret;
 pub mod dom;
 pub mod edit;
 mod editing;
+mod find;
 mod i18n;
 pub mod images;
 pub mod layout;
@@ -58,6 +59,7 @@ pub const NEW_DOCUMENT: &str = "<!DOCTYPE html>
 pub struct RichApp {
     /// The file's text, saving, encodings and the source view.
     source: TextApp,
+    find: find::Find,
     view: View,
     canvas: Canvas,
     zh: bool,
@@ -83,6 +85,7 @@ impl RichApp {
     fn with_source(source: TextApp) -> Self {
         let mut app = Self {
             source,
+            find: Default::default(),
             view: View::Design,
             canvas: Canvas::Phone,
             zh: true,
@@ -203,6 +206,7 @@ impl RichApp {
                     },
                 };
                 self.ribbon_tab = Some("home".into());
+                self.find = Default::default();
             }
             "view.canvas" => {
                 self.canvas = match params.get("value").and_then(Value::as_str) {
@@ -495,6 +499,13 @@ impl weave_ribbon::HostedRibbon for RichApp {
         }
         if ui.selectable_label(!source, self.tr("设计")).clicked() && source {
             let _ = self.command("view.mode", json!({ "value": "design" }));
+        }
+        if !source
+            && ui
+                .selectable_label(self.find.open, self.tr("查找"))
+                .clicked()
+        {
+            self.open_find(false);
         }
     }
 }

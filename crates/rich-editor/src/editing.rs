@@ -158,7 +158,7 @@ impl RichApp {
     }
 
     /// Make `text` the file's text as one edit (typing merges with the typing before it).
-    fn commit(&mut self, text: String, typing: bool) {
+    pub(crate) fn commit(&mut self, text: String, typing: bool) {
         let old = self.source.text();
         if old == text {
             return;
@@ -405,6 +405,8 @@ impl RichApp {
     ) -> Option<Result<Value, String>> {
         let value = params.get("value").and_then(Value::as_str);
         match id {
+            "edit.find" | "edit.replace" => self.open_find(id == "edit.replace"),
+            "edit.findNext" | "edit.findPrevious" => self.step_find(id == "edit.findNext"),
             "edit.selectAll" => self.select_all(),
             "format.bold" => self.toggle(Toggle::Bold),
             "format.italic" => self.toggle(Toggle::Italic),

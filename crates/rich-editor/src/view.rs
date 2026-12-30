@@ -37,12 +37,28 @@ pub struct Cache {
     /// Give the page the keyboard again (after a ribbon click).
     pub(crate) refocus: bool,
     /// Scroll the caret into view after the next layout.
-    reveal: bool,
+    pub(crate) reveal: bool,
 }
 
 pub fn show(app: &mut RichApp, ui: &mut Ui) {
     weave_text_editor::ensure_fonts(ui.ctx());
     app.cache.time = ui.input(|i| i.time);
+    // A ribbon button or a just-dismissed find bar may still have keyboard
+    // focus. Text fields keep their local history; the rest targets the body.
+    if !ui.ctx().text_edit_focused() && app.cache.preedit.is_empty() {
+        let cmd = egui::Modifiers::COMMAND;
+        let redo = ui.input_mut(|i| {
+            i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::Z)
+                || i.consume_key(cmd, egui::Key::Y)
+        });
+        if redo || ui.input_mut(|i| i.consume_key(cmd, egui::Key::Z)) {
+            let _ = app.command(
+                if redo { "edit.redo" } else { "edit.undo" },
+                serde_json::Value::Null,
+            );
+            app.cache.reveal = true;
+        }
+    }
     if app.ribbon_tab.is_some() {
         egui::Panel::top("weave-rich-commands")
             .exact_size(36.0)
@@ -54,6 +70,7 @@ pub fn show(app: &mut RichApp, ui: &mut Ui) {
             .show(ui, |ui| app.design_ribbon(ui));
     }
     app.sync_document();
+    crate::find::bar(app, ui);
     egui::Panel::bottom("weave-rich-status")
         .exact_size(24.0)
         .frame(
@@ -142,6 +159,7 @@ fn ensure_page(app: &mut RichApp, ctx: &egui::Context, width: f32) {
         app.cache.page = Some((width, page));
         app.cache.pixels_per_point = ppp;
     }
+    app.update_find(stale);
 }
 
 fn canvas(app: &mut RichApp, ui: &mut Ui) {
@@ -163,7 +181,12 @@ fn canvas(app: &mut RichApp, ui: &mut Ui) {
                 (size.x + MARGIN * 2.0).max(ui.available_width()),
                 size.y + MARGIN * 2.0,
             );
-            let (rect, response) = ui.allocate_exact_size(total, Sense::click_and_drag());
+            let (_, rect) = ui.allocate_space(total);
+            let response = ui.interact(
+                rect,
+                ui.make_persistent_id("rich-body"),
+                Sense::click_and_drag(),
+            );
             let left = if size.x + MARGIN * 2.0 <= rect.width() {
                 rect.center().x - size.x / 2.0
             } else {
@@ -395,9 +418,6 @@ fn key_press(app: &mut RichApp, key: egui::Key, modifiers: egui::Modifiers) {
         Key::B if command => run(app, "format.bold"),
         Key::I if command => run(app, "format.italic"),
         Key::U if command => run(app, "format.underline"),
-        Key::Z if command && shift => run(app, "edit.redo"),
-        Key::Y if command => run(app, "edit.redo"),
-        Key::Z if command => run(app, "edit.undo"),
         Key::ArrowLeft if line_edge => move_caret(app, Move::LineEdge(false), shift),
         Key::ArrowRight if line_edge => move_caret(app, Move::LineEdge(true), shift),
         Key::ArrowUp if command => move_caret(app, Move::DocumentEdge(false), shift),
@@ -495,7 +515,9 @@ fn paint_selection(
         return;
     };
     let offset = origin.to_vec2();
-    let highlight = if focused {
+    let highlight = if app.search_selection() {
+        Color32::from_rgba_unmultiplied(255, 185, 0, 125)
+    } else if focused {
         Color32::from_rgba_unmultiplied(40, 120, 255, 70)
     } else {
         Color32::from_rgba_unmultiplied(120, 120, 120, 50)
