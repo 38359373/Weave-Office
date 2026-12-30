@@ -41,7 +41,10 @@ impl OpeningMetadata {
 
 /// Read a last-component-symlink-safe attribute with a strict allocation cap.
 fn read_attribute(path: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
-    read_attribute_with(|buffer| rustix::fs::lgetxattr(path, name, buffer))
+    read_attribute_with(|buffer| {
+        // An empty output buffer reports bytes copied, not the attribute length.
+        if buffer.is_empty() { rustix::fs::lgetxattr_query(path, name) } else { rustix::fs::lgetxattr(path, name, buffer) }
+    })
 }
 
 /// Probe the length before allocating. A concurrently grown value fails safely; unreadable
@@ -290,7 +293,11 @@ mod tests {
         assert!(OpeningMetadata::read(&file).is_err());
         crate::editing::write_atomically(file.to_str().unwrap(), b"new PDF").unwrap();
         assert_eq!(std::fs::read(&file).unwrap(), b"new PDF");
-        assert_eq!(xattr::get(&file, OPEN_WITH).unwrap().unwrap().len(), MAX_ATTRIBUTE + 1);
+        // xattr 1.6 uses a zero-length buffer on the large-value path. Read into a
+        // full buffer so this assertion checks every preserved byte independently.
+        let mut data = vec![0; MAX_ATTRIBUTE + 1];
+        assert_eq!(rustix::fs::lgetxattr(&file, OPEN_WITH, &mut data[..]).unwrap(), data.len());
+        assert!(data.iter().all(|&b| b == b'x'));
         assert_eq!(xattr::get(&file, QUARANTINE).unwrap(), Some(b"0082;1234;Preview;".to_vec()));
         std::fs::remove_dir_all(dir).unwrap();
     }
