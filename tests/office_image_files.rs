@@ -253,3 +253,42 @@ fn grid_picture_service_keeps_original_bytes_through_insert_and_reopen() {
         "reopened workbook lost the image bytes"
     );
 }
+
+#[test]
+fn rich_export_and_print_include_relative_images_and_unsaved_html() {
+    use weave_office::output::{PdfPurpose, pdf_bytes};
+    let dir = tempfile::tempdir().unwrap();
+    let html = dir.path().join("article.html");
+    fs::write(&html, "<p>original</p>").unwrap();
+    fs::write(dir.path().join("图 1.png"), PNG).unwrap();
+    let mut host = Host::default();
+    let id = host.open(&html).unwrap();
+    let editor = &mut host.documents.get_mut(&id).unwrap().editor;
+    let Editor::Rich(app) = editor else {
+        panic!("expected rich editor")
+    };
+    app.apply(weave_text_editor::edit::Edit {
+        range: 0..app.text().len(),
+        text: r#"<p>Unsaved image</p><img src="图%201.png" width="60" height="60">"#.into(),
+        selection: weave_text_editor::edit::Selection::caret(0),
+    });
+    for purpose in [PdfPurpose::Export, PdfPurpose::Print] {
+        let bytes = pdf_bytes(editor, purpose).unwrap();
+        let mut reader = pdfcraft_engine::Session::new();
+        reader
+            .open("copy.pdf", None, std::sync::Arc::new(bytes), None)
+            .unwrap();
+        let document = &reader.docs()[0];
+        let images =
+            pdfcraft_engine::export::extract_images(&document.export_source(), &[0], 1).unwrap();
+        assert_eq!(images.images.len(), 1, "{purpose:?}: {:?}", images.skipped);
+        assert!(
+            pdfcraft_engine::export::Exporter::new(document)
+                .text(0)
+                .unwrap()
+                .contains("Unsaved image")
+        );
+    }
+    assert!(host.dirty(id));
+    assert_eq!(fs::read_to_string(html).unwrap(), "<p>original</p>");
+}

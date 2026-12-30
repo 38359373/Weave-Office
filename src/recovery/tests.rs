@@ -38,7 +38,7 @@ fn a_crashed_run_s_copies_are_found_by_the_next_run_and_a_clean_exit_leaves_none
         bytes(b"two"),
         now,
     );
-    first.flush();
+    first.flush().unwrap();
     // While the first run is alive, another instance must not offer or delete its copies.
     let second = Recovery::open(root.path()).unwrap();
     assert!(second.found().is_empty());
@@ -70,6 +70,9 @@ fn a_crashed_run_s_copies_are_found_by_the_next_run_and_a_clean_exit_leaves_none
         Some(Path::new("/docs/报告.docx"))
     );
     assert_eq!(docx.file.extension().unwrap(), "docx");
+    let other = Recovery::open(root.path()).unwrap();
+    assert!(other.found().is_empty());
+    drop(other);
     next.clear_found();
     let dir = next.dir().to_path_buf();
     drop(next);
@@ -90,7 +93,7 @@ fn a_saved_or_closed_document_s_copy_is_removed() {
     assert_eq!(run.due(ids[0], false, now, now), Err(None));
     // Closed: no longer open.
     run.retain(&[]);
-    run.flush();
+    run.flush().unwrap();
     let left: Vec<_> = std::fs::read_dir(run.dir())
         .unwrap()
         .flatten()
@@ -138,17 +141,17 @@ fn an_unchanged_copy_is_not_written_again_and_failures_are_reported() {
         Box::new(|| Err("boom".into())),
         now,
     );
-    // flush() restarts the worker, which forgets what it wrote; check before it.
-    std::thread::sleep(Duration::from_millis(200));
+    run.flush().unwrap();
     let manifest = run.dir().join(format!("{}.json", id.get()));
     let written = std::fs::metadata(&manifest).unwrap().modified().unwrap();
     run.copy(id, DocumentKind::Pdf, "a.pdf", None, bytes(b"same"), now);
-    std::thread::sleep(Duration::from_millis(200));
+    run.flush().unwrap();
     assert_eq!(
         std::fs::metadata(&manifest).unwrap().modified().unwrap(),
         written
     );
     assert_eq!(run.take_errors(), ["a.pdf: boom"]);
+    assert_eq!(run.due(id, true, now + INTERVAL, now), Ok(()));
 }
 
 #[test]
@@ -166,4 +169,78 @@ fn a_folder_without_a_complete_copy_offers_nothing() {
     assert!(run.found().is_empty());
     run.clear_found();
     assert!(!dir.exists());
+}
+
+#[test]
+fn a_failed_snapshot_warns_only_its_tab_until_a_successful_retry() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = tabs(2);
+    let now = Instant::now();
+    let mut run = Recovery::open(root.path()).unwrap();
+    run.copy(
+        ids[0],
+        DocumentKind::PlainText,
+        "bad",
+        None,
+        Box::new(|| panic!("serializer failed")),
+        now,
+    );
+    run.copy(
+        ids[1],
+        DocumentKind::PlainText,
+        "other",
+        None,
+        bytes(b"kept"),
+        now,
+    );
+    run.flush().unwrap();
+    assert_eq!(run.take_errors().len(), 1);
+    assert!(run.failure(ids[0]).is_some());
+    assert_eq!(run.failure(ids[1]), None);
+    assert_eq!(std::fs::read(run.dir().join("2.txt")).unwrap(), b"kept");
+    run.copy(
+        ids[0],
+        DocumentKind::PlainText,
+        "bad",
+        None,
+        bytes(b"retry"),
+        now + INTERVAL,
+    );
+    run.flush().unwrap();
+    assert!(run.take_errors().is_empty());
+    assert_eq!(run.failure(ids[0]), None);
+}
+
+#[test]
+fn cleanup_does_not_discard_unreadable_or_unoffered_drafts() {
+    let root = tempfile::tempdir().unwrap();
+    let id = tabs(1)[0];
+    let mut run = Recovery::open(root.path()).unwrap();
+    run.copy(
+        id,
+        DocumentKind::PlainText,
+        "good",
+        None,
+        bytes(b"good"),
+        Instant::now(),
+    );
+    let dir = run.dir().to_owned();
+    run.crash();
+    std::fs::write(dir.join("2.json"), b"unreadable").unwrap();
+    std::fs::write(dir.join("2.txt"), b"unoffered draft").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("1.json", dir.join("3.json")).unwrap();
+        std::os::unix::fs::symlink("2.txt", dir.join("3.txt")).unwrap();
+    }
+    let mut next = Recovery::open(root.path()).unwrap();
+    assert_eq!(next.found().len(), 1);
+    next.clear_found();
+    assert!(!dir.join("1.txt").exists());
+    assert!(!dir.join("1.json").exists());
+    assert_eq!(
+        std::fs::read(dir.join("2.txt")).unwrap(),
+        b"unoffered draft"
+    );
+    assert!(dir.join("2.json").is_file());
 }

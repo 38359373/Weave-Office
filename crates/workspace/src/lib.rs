@@ -36,9 +36,9 @@ impl DocumentKind {
     pub fn from_path(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
-            "docx" | "docm" | "doc" | "odt" | "rtf" => Some(Self::Text),
-            "xlsx" | "xlsm" | "xls" | "ods" | "csv" => Some(Self::Spreadsheet),
-            "pptx" | "pptm" | "ppt" | "odp" => Some(Self::Presentation),
+            "docx" | "docm" | "dotx" | "doc" | "odt" | "rtf" => Some(Self::Text),
+            "xlsx" | "xlsm" | "xltx" | "xls" | "ods" | "csv" => Some(Self::Spreadsheet),
+            "pptx" | "pptm" | "potx" | "ppsx" | "ppt" | "odp" => Some(Self::Presentation),
             "pdf" => Some(Self::Pdf),
             "md" | "markdown" | "mdown" | "mkd" | "mdx" => Some(Self::Markdown),
             "html" | "htm" | "xhtml" | "shtml" => Some(Self::RichText),
@@ -49,33 +49,39 @@ impl DocumentKind {
 
     /// The extension a new document of this kind is saved with.
     pub fn default_extension(self) -> &'static str {
+        self.save_extensions().first().copied().unwrap_or("txt")
+    }
+
+    /// Writable suffixes in picker order. Plain text can use arbitrary names.
+    pub fn save_extensions(self) -> &'static [&'static str] {
         match self {
-            Self::Text => "docx",
-            Self::Spreadsheet => "xlsx",
-            Self::Presentation => "pptx",
-            Self::Pdf => "pdf",
-            Self::Markdown => "md",
-            Self::PlainText => "txt",
-            Self::RichText => "html",
+            Self::Text => &["docx"],
+            Self::Spreadsheet => &["xlsx"],
+            Self::Presentation => &["pptx"],
+            Self::Pdf => &["pdf"],
+            Self::PlainText => &[],
+            Self::Markdown => &["md", "markdown", "mdown", "mkd", "mdx", "txt"],
+            Self::RichText => &["html", "htm", "xhtml", "shtml"],
         }
     }
 
-    /// Whether this kind of document can be saved to `path`. Office documents and PDFs keep
-    /// their own format; a text file can be saved under any name, Markdown as Markdown.
+    /// Plain text accepts custom names but cannot masquerade as binary Office files.
     pub fn can_save_to(self, path: &Path) -> bool {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase);
-        match self {
-            Self::PlainText => true,
-            Self::RichText => matches!(ext.as_deref(), Some("html" | "htm" | "xhtml" | "shtml")),
-            Self::Markdown => matches!(
-                ext.as_deref(),
-                Some("md" | "markdown" | "mdown" | "mkd" | "mdx" | "txt")
-            ),
-            _ => ext.as_deref() == Some(self.default_extension()),
+            .unwrap_or_default();
+        if self == Self::PlainText {
+            return ext.eq_ignore_ascii_case("csv")
+                || ext.eq_ignore_ascii_case("rtf")
+                || !matches!(
+                    Self::from_path(path),
+                    Some(Self::Text | Self::Spreadsheet | Self::Presentation | Self::Pdf)
+                );
         }
+        self.save_extensions()
+            .iter()
+            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
     }
 }
 
@@ -300,6 +306,22 @@ mod tests {
         }
     }
     #[test]
+    fn templates_and_shows_open_but_save_to_regular_documents() {
+        use DocumentKind::*;
+        for (name, kind) in [
+            ("a.dotx", Text),
+            ("a.xltx", Spreadsheet),
+            ("a.POTX", Presentation),
+            ("a.ppsx", Presentation),
+        ] {
+            let path = Path::new(name);
+            assert_eq!(DocumentKind::from_path(path), Some(kind));
+            assert!(!kind.can_save_to(path));
+            assert!(!PlainText.can_save_to(path));
+        }
+    }
+
+    #[test]
     fn save_targets_follow_each_kind() {
         assert!(DocumentKind::Text.can_save_to(Path::new("a.DOCX")));
         assert!(!DocumentKind::Text.can_save_to(Path::new("a.md")));
@@ -307,6 +329,9 @@ mod tests {
         assert!(!DocumentKind::Markdown.can_save_to(Path::new("a.docx")));
         assert!(DocumentKind::PlainText.can_save_to(Path::new("Makefile")));
         assert!(DocumentKind::PlainText.can_save_to(Path::new("a.json")));
+        assert!(DocumentKind::PlainText.can_save_to(Path::new("a.csv")));
+        assert!(!DocumentKind::PlainText.can_save_to(Path::new("a.pdf")));
+        assert!(!DocumentKind::PlainText.can_save_to(Path::new("a.DOCX")));
         assert!(DocumentKind::RichText.can_save_to(Path::new("page.HTM")));
         assert!(!DocumentKind::RichText.can_save_to(Path::new("page.md")));
     }

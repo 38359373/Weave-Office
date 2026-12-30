@@ -2,10 +2,40 @@
 
 use crate::icons::{self, Icon};
 use crate::language::tr;
+use crate::output::CopyFormat;
 use eframe::egui;
 use serde_json::Value;
+use std::path::PathBuf;
 
 pub type Command = (String, Value);
+
+/// Keep the menu and toolbar hints consistent with the platform's command key.
+pub(crate) fn shortcut(ctx: &egui::Context, command: &str) -> String {
+    use egui::{Key, KeyboardShortcut, Modifiers};
+    let render = |modifiers, key| ctx.format_shortcut(&KeyboardShortcut::new(modifiers, key));
+    let cmd = Modifiers::COMMAND;
+    match command {
+        "file.new" => render(cmd, Key::N),
+        "file.open" => render(cmd, Key::O),
+        "file.save" => render(cmd, Key::S),
+        "file.save_as" => format!("{} / F12", render(cmd | Modifiers::SHIFT, Key::S)),
+        "file.print" => render(cmd, Key::P),
+        "file.close" => format!("{} / {}", render(cmd, Key::W), render(cmd, Key::F4)),
+        "file.options" => render(cmd, Key::Comma),
+        "app.quit" if ctx.os().is_mac() => render(cmd, Key::Q),
+        "app.quit" => render(Modifiers::ALT, Key::F4),
+        "edit.undo" => render(cmd, Key::Z),
+        "edit.redo" => render(cmd | Modifiers::SHIFT, Key::Z),
+        _ => String::new(),
+    }
+}
+
+pub(crate) fn pane_shortcut(ctx: &egui::Context, key: egui::Key) -> String {
+    ctx.format_shortcut(&egui::KeyboardShortcut::new(
+        egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+        key,
+    ))
+}
 
 /// The host refreshes this before painting the active editor's header prefix. The editor's
 /// modal keeps running; these controls must not start a competing document operation.
@@ -15,21 +45,33 @@ pub(crate) fn set_host_navigation_blocked(ctx: &egui::Context, blocked: bool) {
     });
 }
 
+/// The host owns history. Editors draw the same menu inside their own UI context.
+pub(crate) fn set_recent(ctx: &egui::Context, recent: &[PathBuf]) {
+    ctx.data_mut(|data| {
+        let paths = data.get_temp_mut_or_default::<Vec<PathBuf>>(egui::Id::unique("weave-recent"));
+        if paths != recent {
+            paths.clear();
+            paths.extend_from_slice(recent);
+        }
+    });
+}
+
 /// Draw the compact controls before an editor's ribbon tabs.
 pub fn toolbar(ui: &mut egui::Ui, can_undo: bool, can_redo: bool) -> Vec<Command> {
-    draw_toolbar(ui, true, can_undo, can_redo)
+    draw_toolbar(ui, true, can_undo, can_redo, &[])
 }
 
 /// Draw the same controls on the start page, with document actions unavailable.
 pub fn toolbar_for_home(ui: &mut egui::Ui) -> Vec<Command> {
-    draw_toolbar(ui, false, false, false)
+    draw_toolbar(ui, false, false, false, &[])
 }
 
-fn draw_toolbar(
+pub(crate) fn draw_toolbar(
     ui: &mut egui::Ui,
     has_document: bool,
     can_undo: bool,
     can_redo: bool,
+    extra_exports: &[(CopyFormat, &str)],
 ) -> Vec<Command> {
     let navigation_enabled = !ui.ctx().data(|data| {
         data.get_temp::<bool>(egui::Id::unique("weave-host-navigation-blocked"))
@@ -38,62 +80,82 @@ fn draw_toolbar(
     ui.visuals_mut().button_frame = false;
     let mut commands = Vec::new();
     ui.menu_button(tr("文件"), |ui| {
-        menu_item(ui, &mut commands, "新建", "⌘N", "file.new", true);
-        menu_item(ui, &mut commands, "打开", "⌘O", "file.open", true);
+        menu_item(ui, &mut commands, "新建", "file.new", true);
+        menu_item(ui, &mut commands, "打开", "file.open", true);
+        let recent = ui
+            .ctx()
+            .data(|data| data.get_temp::<Vec<PathBuf>>(egui::Id::unique("weave-recent")))
+            .unwrap_or_default();
+        if !recent.is_empty() {
+            ui.add_enabled_ui(navigation_enabled, |ui| {
+                ui.menu_button(tr("最近文件"), |ui| {
+                    ui.set_max_width(360.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(ui.ctx().content_rect().height() * 0.6)
+                        .show(ui, |ui| {
+                            for path in &recent {
+                                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                                let label = if recent
+                                    .iter()
+                                    .any(|p| p != path && p.file_name() == path.file_name())
+                                {
+                                    format!(
+                                        "{}  ·  {}",
+                                        name,
+                                        path.parent().unwrap_or(path).display()
+                                    )
+                                } else {
+                                    name.into_owned()
+                                };
+                                if ui
+                                    .add(egui::Button::new(label).truncate())
+                                    .on_hover_text(path.display().to_string())
+                                    .clicked()
+                                {
+                                    commands.push((
+                                        "file.open_recent".into(),
+                                        serde_json::json!({"path": path}),
+                                    ));
+                                    ui.close();
+                                }
+                            }
+                        });
+                });
+            });
+        }
         ui.separator();
-        menu_item(ui, &mut commands, "保存", "⌘S", "file.save", has_document);
-        menu_item(
-            ui,
-            &mut commands,
-            "另存为",
-            "⇧⌘S / F12",
-            "file.save_as",
-            has_document,
-        );
+        menu_item(ui, &mut commands, "保存", "file.save", has_document);
+        menu_item(ui, &mut commands, "另存为", "file.save_as", has_document);
         menu_item(
             ui,
             &mut commands,
             "导出 PDF",
-            "",
             "file.exportPdf",
             has_document,
         );
-        menu_item(ui, &mut commands, "打印", "⌘P", "file.print", has_document);
+        for (format, command) in extra_exports {
+            menu_item(ui, &mut commands, format.title(), command, has_document);
+        }
+        menu_item(ui, &mut commands, "打印", "file.print", has_document);
         ui.separator();
-        menu_item(
-            ui,
-            &mut commands,
-            "关闭",
-            "⌘W / ⌘F4",
-            "file.close",
-            has_document,
-        );
-        menu_item(ui, &mut commands, "设置", "⌘,", "file.options", true);
-        menu_item(ui, &mut commands, "关于", "", "app.about", true);
+        menu_item(ui, &mut commands, "关闭", "file.close", has_document);
+        menu_item(ui, &mut commands, "设置", "file.options", true);
+        menu_item(ui, &mut commands, "关于", "app.about", true);
         ui.separator();
-        menu_item(ui, &mut commands, "退出", "⌘Q", "app.quit", true);
+        menu_item(ui, &mut commands, "退出", "app.quit", true);
     });
 
     for (icon, label, command, enabled) in [
-        (Icon::OpenFolder, "打开 (⌘O)", "file.open", true),
-        (Icon::Save, "保存 (⌘S)", "file.save", has_document),
-        (Icon::Print, "打印 (⌘P)", "file.print", has_document),
-        (
-            Icon::Undo,
-            "撤销 (⌘Z)",
-            "edit.undo",
-            has_document && can_undo,
-        ),
-        (
-            Icon::Redo,
-            "重做 (⇧⌘Z)",
-            "edit.redo",
-            has_document && can_redo,
-        ),
+        (Icon::OpenFolder, "打开", "file.open", true),
+        (Icon::Save, "保存", "file.save", has_document),
+        (Icon::Print, "打印", "file.print", has_document),
+        (Icon::Undo, "撤销", "edit.undo", has_document && can_undo),
+        (Icon::Redo, "重做", "edit.redo", has_document && can_redo),
     ] {
         if ui
             .add_enabled_ui(enabled && navigation_enabled, |ui| {
-                icons::icon_button(ui, icon, tr(label), 28.0)
+                let hint = format!("{} ({})", tr(label), shortcut(ui.ctx(), command));
+                icons::icon_button(ui, icon, &hint, 28.0)
             })
             .inner
             .clicked()
@@ -108,7 +170,6 @@ fn menu_item(
     ui: &mut egui::Ui,
     commands: &mut Vec<Command>,
     label: &str,
-    shortcut: &str,
     command: &str,
     enabled: bool,
 ) {
@@ -122,7 +183,8 @@ fn menu_item(
         "file.new" => Icon::New,
         "file.open" => Icon::OpenFolder,
         "file.save" => Icon::Save,
-        "file.save_as" => Icon::SaveAs,
+        "file.save_as" | "file.saveTemplate" | "file.exportCsv" | "file.exportHtml"
+        | "file.exportPng" => Icon::SaveAs,
         "file.exportPdf" => Icon::ExportPdf,
         "file.print" => Icon::Print,
         "file.close" | "app.quit" => Icon::Close,
@@ -160,7 +222,7 @@ fn menu_item(
             ui.painter().text(
                 egui::pos2(rect.right() - 8.0, rect.center().y),
                 egui::Align2::RIGHT_CENTER,
-                shortcut,
+                shortcut(ui.ctx(), command),
                 egui::FontId::proportional(11.0),
                 ui.visuals().weak_text_color(),
             );
@@ -170,5 +232,22 @@ fn menu_item(
     if clicked {
         commands.push((command.into(), Value::Null));
         ui.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_hints_match_control_and_alt_shortcuts() {
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        assert_eq!(shortcut(&ctx, "file.save"), "Ctrl+S");
+        assert_eq!(shortcut(&ctx, "file.close"), "Ctrl+W / Ctrl+F4");
+        assert_eq!(shortcut(&ctx, "app.quit"), "Alt+F4");
+        let split = pane_shortcut(&ctx, egui::Key::ArrowDown);
+        assert!(split.contains("Ctrl") && split.contains("Alt"));
+        assert!(!split.contains('⌘'));
     }
 }

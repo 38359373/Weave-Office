@@ -21,9 +21,27 @@ Weave Office 的可执行文件本身就是命令行工具:第一个参数是下
 | `export <文件> <输出>` | 另存为 PDF、PNG、CSV、HTML、Markdown、TXT、DOCX 等 |
 | `help [agent\|paths\|props\|命令]` | 帮助;`props` 列出 set/add 支持的属性 |
 
-通用选项:`--json`(统一 JSON 信封)、`--out 文件`(写到另一个文件)、`--dry-run`(不写盘)、`--keep-going`、`--save`、`--password`、`--page N`。
+加 `--json` 可获取结构化结果。用 `--password` 打开受支持的加密文件，用 `--page N` 指定导出图片的页码。
 
-类型名:`word`(.docx .odt .rtf .md .txt .html)、`sheet`(.xlsx .ods .csv)、`slides`(.pptx .odp)、`pdf`;也接受 `docx`、`excel`、`ppt` 等别名。
+### 预览、批量修改和另存
+
+- `set`、`add`、`remove`、`run` 和 `batch` 支持 `--dry-run` 和 `--out 文件`。预览不写入文档。另存和导出必须选择与输入文件不同的目标。
+- 批量修改、预览和另存只接受能在当前文档内完成的编辑。直接保存、打印、导出、切换文档等命令会被拒绝。需要转换格式时，先完成编辑，再单独使用 `export`。
+- `batch` 在所有步骤成功后才写入文件。`--keep-going` 会继续检查余下步骤，任一步失败都不会提交。`--input` 和 `--commands` 二选一。使用 `--save` 可以让命令在没有修改时也保存。
+- PDF 可导出为 PNG、TXT、Markdown、HTML、DOCX、PPTX、RTF 或 PDF。修改 PDF 后使用 `--out` 时，目标须为 PDF。编辑演示模板或放映文件时，可用 `--out 副本.pptx` 保存到新文件。
+
+```sh
+weave-office run report.docx text.insert "text=草稿" --dry-run --json
+weave-office batch report.docx --input edits.json --out reviewed.docx
+weave-office export report.pdf report.md
+weave-office export report.pdf report.html
+```
+
+类型名:`word`(.docx .odt .rtf .md .txt .html)、`sheet`(.xlsx .ods .csv)、`slides`(.pptx .pptm .potx .ppsx)、`pdf`;也接受 `docx`、`excel`、`ppt` 等别名。
+
+`ppt` 是演示文稿类型的别名。遇到旧版 `.ppt` 或 `.odp` 文件，请用桌面版确认调用本机 LibreOffice 转换，保存为 `.pptx` 后再交给命令行处理。命令行不会启动 LibreOffice。
+
+演示文件缺页或媒体损坏时，仍可用 `info`、`view` 检查可读内容。修改这类修复副本时请用 `--out copy.pptx` 指定新文件，保存后应再次核对页数和媒体。
 
 ## 输出与错误
 

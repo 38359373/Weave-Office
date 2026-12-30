@@ -158,12 +158,23 @@ pub fn window_bar<R>(
         Stroke::new(1.0, divider),
     );
 
-    let button_start = rect.right()
-        - if cfg!(target_os = "macos") {
-            0.0
-        } else {
-            3.0 * BUTTON_WIDTH
-        };
+    let maximized = ui
+        .ctx()
+        .input(|input| input.viewport().maximized.unwrap_or(false));
+    let buttons: &[&str] = if cfg!(target_os = "macos") {
+        &[]
+    } else {
+        &[
+            "最小化窗口",
+            if maximized {
+                "还原窗口"
+            } else {
+                "最大化窗口"
+            },
+            "关闭窗口",
+        ]
+    };
+    let button_start = rect.right() - buttons.len() as f32 * BUTTON_WIDTH;
     let content_left = rect.left()
         + if cfg!(target_os = "macos") {
             NATIVE_CONTROLS_WIDTH
@@ -203,9 +214,6 @@ pub fn window_bar<R>(
     content_ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
     content_ui.spacing_mut().interact_size.y = 28.0;
     let result = add_contents(&mut content_ui);
-    let maximized = ui
-        .ctx()
-        .input(|input| input.viewport().maximized.unwrap_or(false));
     for response in drag_responses {
         if response.double_clicked() {
             ui.ctx()
@@ -216,7 +224,7 @@ pub fn window_bar<R>(
     }
 
     let mut close = false;
-    for index in 0..if cfg!(target_os = "macos") { 0 } else { 3 } {
+    for (index, label) in buttons.iter().enumerate() {
         let button_rect = Rect::from_min_max(
             Pos2::new(button_start + index as f32 * BUTTON_WIDTH, rect.top()),
             Pos2::new(
@@ -229,13 +237,7 @@ pub fn window_bar<R>(
             ui.scope_id().with(("weave-window-button", index)),
             Sense::click(),
         );
-        let label = match index {
-            0 => tr("最小化窗口"),
-            1 if maximized => tr("还原窗口"),
-            1 => tr("最大化窗口"),
-            _ => tr("关闭窗口"),
-        };
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr(label)));
         let ink = if index == 2 && response.hovered() {
             Color32::WHITE
         } else if response.hovered() {

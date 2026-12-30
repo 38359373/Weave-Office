@@ -5,6 +5,7 @@ use weave_office::{
     commands::{HostRequest, classify},
     editor::Editor,
     host::Host,
+    output::CopyFormat,
 };
 use weave_workspace::DocumentKind;
 
@@ -46,9 +47,13 @@ fn grid_explicit_export_paths_stay_in_the_host_queue() {
         } else {
             assert_eq!(
                 request,
-                HostRequest::Unsupported {
-                    id: id.into(),
-                    params,
+                HostRequest::ExportCopy {
+                    path: Some(path),
+                    format: if extension == "csv" {
+                        CopyFormat::Csv
+                    } else {
+                        CopyFormat::Html
+                    },
                 }
             );
         }
@@ -89,29 +94,30 @@ fn deck_explicit_export_paths_stay_in_the_host_queue() {
         let params = json!({"path": path.to_string_lossy(), "format": format});
         assert_eq!(
             queued_command(editor, id, params.clone(), &path),
-            HostRequest::Unsupported {
-                id: id.into(),
-                params,
+            HostRequest::ExportCopy {
+                path: Some(path),
+                format: if extension == "png" {
+                    CopyFormat::Png
+                } else {
+                    CopyFormat::Potx
+                },
             }
         );
     }
 
-    let ambiguous = json!({});
+    // The editor owns its format/options dialog. Only a request with explicit
+    // parameters belongs to the host. Opening the dialog must not write anything.
+    let path = directory.path().join("dialog.pdf");
+    let explicit = json!({"format": "pdf", "path": path});
     assert_eq!(
-        editor
-            .command("app.exportDialog", ambiguous.clone())
-            .expect("defer export dialog")["hosted"],
-        true
+        queued_command(editor, "app.exportDialog", explicit, &path),
+        HostRequest::ExportPdf { path: Some(path) }
     );
-    assert_eq!(
-        editor.host_commands(),
-        vec![("app.exportDialog".into(), ambiguous.clone())]
-    );
-    assert_eq!(
-        classify("app.exportDialog", &ambiguous),
-        HostRequest::Unsupported {
-            id: "app.exportDialog".into(),
-            params: ambiguous,
-        }
-    );
+    assert!(!editor.blocks_host_navigation());
+    editor
+        .command("app.exportDialog", json!({}))
+        .expect("open export options");
+    assert!(editor.blocks_host_navigation());
+    assert!(editor.host_commands().is_empty());
+    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
 }

@@ -436,3 +436,106 @@ fn new_code_files_take_the_language_and_extension_of_their_tile() {
         }
     }
 }
+
+#[test]
+fn external_changes_leave_both_versions_intact_until_save_as() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note.md");
+    std::fs::write(&path, "before").unwrap();
+    let mut host = Host::default();
+    let id = host.open(&path).unwrap();
+    edit(&mut host, id, "my changes");
+    std::fs::write(&path, "edited in another app").unwrap();
+    assert!(host.save_as(id, &path).is_err());
+    assert_dirty(&mut host, id, true);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "edited in another app"
+    );
+    let copy = dir.path().join("draft.md");
+    save(&mut host, id, &copy);
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "my changes");
+    edit(&mut host, id, "next version");
+    save(&mut host, id, &copy);
+    std::fs::remove_file(&copy).unwrap();
+    edit(&mut host, id, "another version");
+    assert!(host.save_as(id, &copy).is_err());
+    assert!(!copy.exists());
+    assert_dirty(&mut host, id, true);
+}
+
+#[cfg(unix)]
+#[test]
+fn save_cannot_follow_a_misleading_extension_or_dangling_link() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::default();
+    let id = host.new_document(DocumentKind::PlainText).unwrap();
+    let target = dir.path().join("report.pdf");
+    let link = dir.path().join("notes.txt");
+    symlink(&target, &link).unwrap();
+    assert!(host.save_as(id, &link).is_err());
+    assert!(link.is_symlink());
+    std::fs::write(&target, "original").unwrap();
+    assert!(host.save_as(id, &link).is_err());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+}
+
+#[test]
+fn a_missing_slide_is_repaired_as_an_unsaved_copy_in_the_desktop_and_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.pptx");
+    let copy = dir.path().join("copy.pptx");
+    let mut bytes = fs::read("tests/fixtures/external-origin-slides.pptx").unwrap();
+    // Rename the ZIP entry in its local header and central directory. The presentation
+    // relationships still refer to slide 2, which the reader must now report as lost.
+    let name = b"ppt/slides/slide2.xml";
+    let offsets: Vec<_> = bytes
+        .windows(name.len())
+        .enumerate()
+        .filter_map(|(i, entry)| (entry == name).then_some(i))
+        .collect();
+    assert_eq!(offsets.len(), 2);
+    for offset in offsets {
+        bytes[offset + name.len() - 5] = b'9';
+    }
+    fs::write(&source, &bytes).unwrap();
+    let mut host = Host::default();
+    let id = host.open(&source).unwrap();
+    assert!(host.path(id).is_none());
+    assert!(host.dirty(id));
+    assert_ne!(host.workspace.tab(id).unwrap().title, "source.pptx");
+    assert!(host.save_as(id, &source).is_err());
+    assert_eq!(host.close(id, false), CloseResult::NeedsSave);
+    host.save_as(id, &copy).unwrap();
+    assert_eq!(fs::read(&source).unwrap(), bytes);
+    fs::remove_file(&copy).unwrap();
+    let run = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let out = weave_cli::run(&args, &mut std::io::empty());
+        (
+            out.code,
+            serde_json::from_str::<Value>(&out.stdout).unwrap(),
+        )
+    };
+    let path = source.to_str().unwrap();
+    let output = copy.to_str().unwrap();
+    let (status, info) = run(&["info", path, "--json"]);
+    assert_eq!(status, 0);
+    assert_eq!(info["data"]["slides"], 1);
+    let (status, error) = run(&["run", path, "slide.new", "--json"]);
+    assert_ne!(status, 0);
+    assert!(
+        error["error"]["suggestion"]
+            .as_str()
+            .unwrap()
+            .contains("--out")
+    );
+    assert_ne!(run(&["run", path, "file.save", "--json"]).0, 0);
+    assert_eq!(
+        run(&["run", path, "slide.new", "--out", output, "--json"]).0,
+        0
+    );
+    assert_eq!(run(&["info", output, "--json"]).1["data"]["slides"], 2);
+    assert_eq!(fs::read(source).unwrap(), bytes);
+}

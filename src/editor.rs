@@ -38,6 +38,33 @@ impl Editor {
         Ok(Self::Pdf(Box::new(app)))
     }
 
+    pub(crate) fn slides(session: deckcraft_engine::Session, clipboard: &Clipboard) -> Self {
+        let mut services = deckcraft_ui_egui::Services::default();
+        let clip = clipboard.clone();
+        services.clipboard_html = Some(Box::new(move || clip.html()));
+        let clip = clipboard.clone();
+        services.clipboard_text = Some(Box::new(move || clip.text()));
+        let clip = clipboard.clone();
+        services.clipboard_set_html =
+            Some(Box::new(move |html, text| clip.write_rich(html, text, "")));
+        {
+            let owner = Rc::new(());
+            let clip = clipboard.clone();
+            services.clipboard_set_content = Some(Box::new(move |content, html, text| {
+                clip.write_slides(&owner, content, html, text)
+            }));
+            let clip = clipboard.clone();
+            services.clipboard_content = Some(Box::new(move || clip.slides()));
+            let clip = clipboard.clone();
+            services.clipboard_update_content =
+                Some(Box::new(move |content| clip.update_slides(content)));
+        }
+        let mut app = deckcraft_ui_egui::SlideApp::new(session, services);
+        app.enable_hosted();
+        app.set_hosted_language(language::current().code());
+        Self::Slides(Box::new(app))
+    }
+
     pub fn create(
         kind: DocumentKind,
         path: Option<&Path>,
@@ -161,30 +188,7 @@ impl Editor {
                 } else {
                     session = deckcraft_engine::Session::with_new();
                 }
-                let mut services = deckcraft_ui_egui::Services::default();
-                let clip = clipboard.clone();
-                services.clipboard_html = Some(Box::new(move || clip.html()));
-                let clip = clipboard.clone();
-                services.clipboard_text = Some(Box::new(move || clip.text()));
-                let clip = clipboard.clone();
-                services.clipboard_set_html =
-                    Some(Box::new(move |html, text| clip.write_rich(html, text, "")));
-                {
-                    let owner = Rc::new(());
-                    let clip = clipboard.clone();
-                    services.clipboard_set_content = Some(Box::new(move |content, html, text| {
-                        clip.write_slides(&owner, content, html, text)
-                    }));
-                    let clip = clipboard.clone();
-                    services.clipboard_content = Some(Box::new(move || clip.slides()));
-                    let clip = clipboard.clone();
-                    services.clipboard_update_content =
-                        Some(Box::new(move |content| clip.update_slides(content)));
-                }
-                let mut app = deckcraft_ui_egui::SlideApp::new(session, services);
-                app.enable_hosted();
-                app.set_hosted_language(language::current().code());
-                Self::Slides(Box::new(app))
+                Self::slides(session, clipboard)
             }
             DocumentKind::Pdf => {
                 let mut app = pdfcraft_ui_egui::PdfCraftApp::new();
@@ -313,9 +317,25 @@ impl Editor {
             Self::Rich(a) => a.as_mut(),
         }
     }
+    pub(crate) fn extra_exports(&self) -> &'static [(crate::output::CopyFormat, &'static str)] {
+        use crate::output::CopyFormat;
+        match self {
+            Self::Sheet(_) => &[
+                (CopyFormat::Csv, "file.exportCsv"),
+                (CopyFormat::Html, "file.exportHtml"),
+            ],
+            Self::Slides(_) => &[
+                (CopyFormat::Png, "file.exportPng"),
+                (CopyFormat::Potx, "file.saveTemplate"),
+            ],
+            _ => &[],
+        }
+    }
+
     /// One tab row for every editor: the host's file controls, the editor's tabs, and the
     /// editor's own controls at the right end. The editor draws the open tab's commands below.
     fn ribbon_row(&mut self, ui: &mut egui::Ui) -> Vec<crate::chrome::Command> {
+        let extra_exports = self.extra_exports();
         let ctx = ui.ctx().clone();
         let ribbon = self.ribbon();
         let tabs = ribbon.ribbon_tabs(&ctx);
@@ -331,7 +351,8 @@ impl Editor {
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    commands = crate::chrome::toolbar(ui, can_undo, can_redo);
+                    commands =
+                        crate::chrome::draw_toolbar(ui, true, can_undo, can_redo, extra_exports);
                     ui.add_space(6.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ribbon.ribbon_trailing(ui);
@@ -435,11 +456,11 @@ impl Editor {
             }
             // The copy keeps the file's own encoding and line endings.
             Self::TextFile(app) => {
-                let bytes = app.bytes()?;
+                let bytes = app.recovery_bytes();
                 Box::new(move || Ok(bytes))
             }
             Self::Rich(app) => {
-                let bytes = app.bytes()?;
+                let bytes = app.recovery_bytes();
                 Box::new(move || Ok(bytes))
             }
         })
@@ -471,7 +492,8 @@ impl Editor {
             }
             Self::Slides(app) => {
                 if let Some(doc) = app.session.active_mut() {
-                    doc.path = origin_text;
+                    // An import's source is a folder hint, never a writable slide deck.
+                    doc.path = origin_text.filter(|name| kind.can_save_to(Path::new(name)));
                 }
             }
             Self::Pdf(_) => {}

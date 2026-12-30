@@ -435,3 +435,99 @@ fn wrong_or_missing_extension_is_not_written_and_same_export_can_retry() {
     assert!(fs::read(&correct).unwrap().starts_with(b"PK"));
     Host::default().open(&correct).unwrap();
 }
+
+#[test]
+fn sheet_copies_use_the_current_sheet_without_saving_the_workbook() {
+    use weave_office::output::CopyFormat;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("report.xlsx");
+    let mut host = Host::default();
+    let id = host.new_document(DocumentKind::Spreadsheet).unwrap();
+    host.active_mut()
+        .unwrap()
+        .editor
+        .command("cell.set", json!({"cell":"A1", "input":"only-on-first"}))
+        .unwrap();
+    host.save_as(id, &source).unwrap();
+    let original = fs::read(&source).unwrap();
+    let editor = &mut host.active_mut().unwrap().editor;
+    editor
+        .command("home.insertSheet", json!({"name":"Sales"}))
+        .unwrap();
+    editor
+        .command("sheet.activate", json!({"sheet":"Sales"}))
+        .unwrap();
+    editor
+        .command("cell.set", json!({"cell":"A1", "input":"上海,冬季"}))
+        .unwrap();
+    for (format, file) in [
+        (CopyFormat::Csv, "销售.CSV"),
+        (CopyFormat::Html, "销售.htm"),
+    ] {
+        let path = dir.path().join(file);
+        host.export_as(id, &path, format).unwrap();
+        let body = fs::read_to_string(&path).unwrap();
+        assert!(!body.contains("only-on-first"));
+        assert!(body.contains("上海,冬季"));
+        if format == CopyFormat::Csv {
+            assert!(body.contains("\"上海,冬季\""));
+        } else {
+            assert!(body.contains("<table"));
+        }
+        assert_eq!(
+            host.path(id),
+            Some(source.canonicalize().unwrap().as_path())
+        );
+        assert!(host.dirty(id));
+        assert_eq!(fs::read(&source).unwrap(), original);
+    }
+    let csv = dir.path().join("销售.CSV");
+    let before = fs::read(&csv).unwrap();
+    host.open(&csv).unwrap();
+    assert!(host.export_as(id, &csv, CopyFormat::Csv).is_err());
+    assert_eq!(fs::read(csv).unwrap(), before);
+    assert!(host.export_as(id, &source, CopyFormat::Csv).is_err());
+    assert_eq!(fs::read(source).unwrap(), original);
+}
+
+#[test]
+fn slide_image_and_template_are_real_copies_of_unsaved_edits() {
+    use weave_office::output::CopyFormat;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("deck.pptx");
+    let mut host = Host::default();
+    let id = host.new_document(DocumentKind::Presentation).unwrap();
+    host.save_as(id, &source).unwrap();
+    let original = fs::read(&source).unwrap();
+    title(&mut host, id, "新标题");
+    let png = dir.path().join("current.png");
+    host.export_as(id, &png, CopyFormat::Png).unwrap();
+    let image = fs::read(png).unwrap();
+    assert!(image.starts_with(b"\x89PNG\r\n\x1a\n"));
+    let template = dir.path().join("template.potx");
+    host.export_as(id, &template, CopyFormat::Potx).unwrap();
+    let template_bytes = fs::read(&template).unwrap();
+    let reopened = host.open(&template).unwrap();
+    assert_eq!(
+        deck(&mut host, reopened)
+            .session
+            .active()
+            .unwrap()
+            .doc
+            .slides[0]
+            .title(),
+        "新标题"
+    );
+    title(&mut host, reopened, "副本");
+    assert!(host.save_as(reopened, &template).is_err());
+    let copy = dir.path().join("copy.pptx");
+    host.save_as(reopened, &copy).unwrap();
+    assert_eq!(fs::read(&template).unwrap(), template_bytes);
+    assert_eq!(fs::read(source).unwrap(), original);
+    assert!(host.dirty(id));
+    assert!(
+        host.export_as(id, &dir.path().join("bad.csv"), CopyFormat::Csv)
+            .is_err()
+    );
+    assert!(!dir.path().join("bad.csv").exists());
+}

@@ -4,6 +4,7 @@ use crate::{
     dialog::{self, ButtonKind},
     file_dialog::{FileDialog, FileDialogMode, FileDialogOptions, FileDialogResult},
     host::{Host, extension},
+    output::CopyFormat,
 };
 use eframe::egui::{self, Color32, Key, RichText};
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ enum Action {
     Activate(TabId),
     Save(TabId, bool),
     SaveTo(TabId, PathBuf),
-    ExportPdf(TabId, Option<PathBuf>),
+    Export(TabId, CopyFormat, Option<PathBuf>),
     Close(Vec<TabId>, bool),
     Command(&'static str),
     Reorder(TabId, TabId),
@@ -37,6 +38,7 @@ enum Action {
     ClosePane(u64),
 }
 struct ClosePlan {
+    previous: Option<TabId>,
     ids: Vec<TabId>,
     index: usize,
     quit: bool,
@@ -45,7 +47,7 @@ struct ClosePlan {
 enum FilePurpose {
     Open,
     Save(TabId),
-    ExportPdf(TabId),
+    Export(TabId, CopyFormat),
     Pdf { tab: TabId, request: u64 },
     Office { tab: TabId, request: u64 },
 }
@@ -88,6 +90,7 @@ pub struct WeaveApp {
     last_input: std::time::Instant,
     close_focus: Option<TabId>,
     error: Option<String>,
+    slide_import: Option<crate::slide_import::SlideImport>,
     new_picker: bool,
     new_anchor: Option<crate::new_document::Anchor>,
     preferences: bool,
@@ -114,6 +117,7 @@ impl WeaveApp {
     }
     fn blocking_dialog_open(&self) -> bool {
         self.restore_prompt
+            || self.slide_import.is_some()
             || self.close_plan.is_some()
             || self.preferences
             || self.error.is_some()
@@ -156,6 +160,7 @@ impl WeaveApp {
             last_input: std::time::Instant::now(),
             close_focus: None,
             error: None,
+            slide_import: None,
             new_picker: false,
             new_anchor: None,
             preferences: false,
@@ -186,7 +191,9 @@ impl WeaveApp {
                 self.restore_prompt = !recovery.found().is_empty();
                 self.recovery = Some(recovery);
             }
-            Err(error) => eprintln!("automatic recovery is off: {error}"),
+            Err(error) => {
+                self.error = Some(format!("{}\n{error}", tr("自动恢复不可用，请及时保存文件")));
+            }
         }
     }
     /// Reopen every copy a crashed run left as an unsaved document, then delete that run's
@@ -206,18 +213,17 @@ impl WeaveApp {
                 &found.file,
                 found.manifest.origin.as_deref(),
             ) {
-                Ok(id) => {
-                    if let Ok(snapshot) = self.host.documents[&id].editor.snapshot() {
-                        recovery.copy(
-                            id,
-                            kind,
-                            &found.manifest.title,
-                            found.manifest.origin.as_deref(),
-                            snapshot,
-                            std::time::Instant::now(),
-                        );
-                    }
-                }
+                Ok(id) => match self.host.documents[&id].editor.snapshot() {
+                    Ok(snapshot) => recovery.copy(
+                        id,
+                        kind,
+                        &found.manifest.title,
+                        found.manifest.origin.as_deref(),
+                        snapshot,
+                        std::time::Instant::now(),
+                    ),
+                    Err(error) => errors.push(format!("{}: {error}", found.manifest.title)),
+                },
                 Err(error) => errors.push(
                     tr("无法恢复 {title}：{error}")
                         .replace("{title}", &found.manifest.title)
@@ -225,7 +231,10 @@ impl WeaveApp {
                 ),
             }
         }
-        recovery.flush();
+        if let Err(error) = recovery.flush() {
+            errors.push(error);
+        }
+        errors.extend(recovery.take_errors());
         if errors.is_empty() {
             recovery.clear_found();
         } else {
@@ -247,6 +256,9 @@ impl WeaveApp {
             .map(|tab| tab.id)
             .collect();
         recovery.retain(&ids);
+        for error in recovery.take_errors() {
+            eprintln!("automatic recovery: {error}");
+        }
         let mut wake: Option<std::time::Duration> = None;
         for id in ids {
             match recovery.due(id, self.host.dirty(id), now, self.last_input) {
@@ -256,17 +268,17 @@ impl WeaveApp {
                     else {
                         continue;
                     };
-                    if let Ok(snapshot) = document.editor.snapshot() {
-                        let origin = tab.path.as_deref().or(document.origin.as_deref());
-                        recovery.copy(id, tab.kind, &tab.title, origin, snapshot, now);
-                    }
+                    let snapshot = document
+                        .editor
+                        .snapshot()
+                        .unwrap_or_else(|error| Box::new(move || Err(error)));
+                    let origin = tab.path.as_deref().or(document.origin.as_deref());
+                    recovery.copy(id, tab.kind, &tab.title, origin, snapshot, now);
+                    ctx.request_repaint_after(crate::recovery::INTERVAL);
                 }
                 Err(Some(wait)) => wake = Some(wake.map_or(wait, |w| w.min(wait))),
                 Err(None) => {}
             }
-        }
-        for error in recovery.take_errors() {
-            eprintln!("automatic recovery: {error}");
         }
         if let Some(wait) = wake {
             ctx.request_repaint_after(wait);
@@ -287,6 +299,7 @@ impl WeaveApp {
     }
     fn apply_weave_style(&self, ctx: &egui::Context) {
         crate::chrome::set_host_navigation_blocked(ctx, self.editor_blocks_host_navigation());
+        crate::chrome::set_recent(ctx, &self.settings.recent);
         let style = crate::theme::style(ctx);
         if ctx.global_style().as_ref() != &style {
             ctx.set_global_style(style);
@@ -340,8 +353,10 @@ impl WeaveApp {
     fn file_directory(&self) -> Option<PathBuf> {
         self.settings
             .recent
-            .first()
-            .and_then(|path| path.parent().map(Path::to_path_buf))
+            .iter()
+            .filter_map(|path| path.parent())
+            .find(|dir| dir.is_dir())
+            .map(Path::to_path_buf)
     }
     fn choose_file(
         &mut self,
@@ -357,28 +372,47 @@ impl WeaveApp {
             purpose,
         });
     }
-    fn export_pdf(&mut self, id: TabId, path: Option<PathBuf>) -> Result<(), String> {
+    fn export_copy(
+        &mut self,
+        id: TabId,
+        format: CopyFormat,
+        path: Option<PathBuf>,
+    ) -> Result<(), String> {
         if !self.receive_sheet_transfers() {
             return Err(self.error.clone().unwrap_or_default());
         }
         if let Some(path) = path {
-            return self.host.export_pdf_as(id, &path);
+            return self.host.export_as(id, &path, format);
         }
         let tab = self.host.workspace.tab(id).ok_or("标签不存在")?;
         let stem = Path::new(&tab.title)
             .file_stem()
             .and_then(|name| name.to_str())
             .unwrap_or(&tab.title);
+        let ext = format.extension();
         let options = FileDialogOptions {
-            title: tr("导出 PDF 副本").into(),
-            file_name: tr("{stem}-导出.pdf").replace("{stem}", stem),
+            title: format.title().into(),
+            file_name: tr("{stem}-导出.{ext}")
+                .replace("{ext}", ext)
+                .replace("{stem}", stem),
             directory: tab
                 .path
                 .as_ref()
                 .and_then(|path| path.parent().map(Path::to_path_buf)),
-            filters: vec![("PDF".into(), vec!["pdf".into()])],
+            filters: vec![(
+                ext.to_uppercase(),
+                if format == CopyFormat::Html {
+                    vec!["html".into(), "htm".into()]
+                } else {
+                    vec![ext.into()]
+                },
+            )],
         };
-        self.choose_file(FileDialogMode::Save, options, FilePurpose::ExportPdf(id));
+        self.choose_file(
+            FileDialogMode::Save,
+            options,
+            FilePurpose::Export(id, format),
+        );
         Ok(())
     }
     fn receive_file_requests(&mut self) {
@@ -505,7 +539,7 @@ impl WeaveApp {
         if let Err(error) = self.finish_file_selection(pending.purpose, paths, ctx) {
             let retryable = selected
                 && match pending.purpose {
-                    FilePurpose::Save(_) | FilePurpose::ExportPdf(_) => true,
+                    FilePurpose::Save(_) | FilePurpose::Export(..) => true,
                     FilePurpose::Office { tab, request } => self
                         .host
                         .documents
@@ -527,7 +561,7 @@ impl WeaveApp {
         paths: Option<Vec<PathBuf>>,
         ctx: &egui::Context,
     ) -> Result<(), String> {
-        if matches!(purpose, FilePurpose::Save(_) | FilePurpose::ExportPdf(_))
+        if matches!(purpose, FilePurpose::Save(_) | FilePurpose::Export(..))
             && !self.receive_sheet_transfers()
         {
             return Err(self.error.clone().unwrap_or_default());
@@ -553,7 +587,7 @@ impl WeaveApp {
             }
             FilePurpose::Save(id) => {
                 if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
-                    self.host.save_as(id, &path).map(|_| {
+                    self.host.save_selected(id, &path).map(|_| {
                         self.reveal_tab = Some(id);
                         if let Some(path) = self.host.path(id).map(Path::to_path_buf) {
                             self.remember(path);
@@ -569,9 +603,9 @@ impl WeaveApp {
                     Ok(())
                 }
             }
-            FilePurpose::ExportPdf(id) => {
+            FilePurpose::Export(id, format) => {
                 if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
-                    self.host.export_pdf_as(id, &path)
+                    self.host.export_as(id, &path, format)
                 } else {
                     Ok(())
                 }
@@ -601,44 +635,15 @@ impl WeaveApp {
             return Err(self.error.clone().unwrap_or_default());
         }
         let tab = self.host.workspace.tab(id).ok_or("标签不存在")?;
-        // A text file keeps its own extension; other kinds save in their own format.
-        let own_extension = Path::new(&tab.title)
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|_| tab.kind == DocumentKind::PlainText)
-            .map(str::to_owned);
-        let ext = own_extension
-            .as_deref()
-            .unwrap_or(extension(tab.kind))
-            .to_owned();
-        let ext = ext.as_str();
-        let path = if !save_as {
-            tab.path.clone().filter(|p| tab.kind.can_save_to(p))
-        } else {
-            None
-        };
-        let Some(path) = path else {
-            let options = FileDialogOptions {
-                title: tr("保存文件").into(),
-                file_name: format!(
-                    "{}.{}",
-                    Path::new(&tab.title)
-                        .file_stem()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(&tab.title),
-                    ext
-                ),
-                directory: tab
-                    .path
-                    .as_deref()
-                    .or(self.host.origin(id))
-                    .and_then(|path| path.parent().map(Path::to_path_buf)),
-                filters: if tab.kind == DocumentKind::PlainText {
-                    Vec::new()
-                } else {
-                    vec![(ext.to_uppercase(), vec![ext.into()])]
-                },
-            };
+        let conflict = self.host.changed_on_disk(id);
+        let direct = tab
+            .path
+            .as_ref()
+            .filter(|p| !save_as && !conflict && tab.kind.can_save_to(p))
+            .cloned();
+        let Some(path) = direct else {
+            let origin = tab.path.as_deref().or(self.host.origin(id));
+            let options = save_options(tab.kind, &tab.title, origin, conflict);
             self.choose_file(FileDialogMode::Save, options, FilePurpose::Save(id));
             return Ok(false);
         };
@@ -679,7 +684,12 @@ impl WeaveApp {
         }
         let mut deferred_opens = VecDeque::new();
         let mut processed_action = false;
-        while self.close_plan.is_none() && self.file_dialogs.is_empty() && self.error.is_none() {
+        while self.close_plan.is_none()
+            && self.file_dialogs.is_empty()
+            && self.error.is_none()
+            && self.slide_import.is_none()
+            && !self.restore_prompt
+        {
             let Some(action) = self.actions.pop_front() else {
                 break;
             };
@@ -728,11 +738,17 @@ impl WeaveApp {
                         self.panes.present(Some(id));
                         Ok(())
                     }
-                    Err(error) => Err(format!(
-                        "{} “{}”\n{error}",
-                        tr("无法打开文件"),
-                        path.display()
-                    )),
+                    Err(error) => match crate::slide_import::SlideImport::offer(&path, &error) {
+                        Ok(import) => {
+                            self.slide_import = Some(import);
+                            Ok(())
+                        }
+                        Err(error) => Err(format!(
+                            "{} “{}”\n{error}",
+                            tr("无法打开文件"),
+                            path.display()
+                        )),
+                    },
                 },
                 Action::Activate(id) => {
                     self.host.workspace.activate(id);
@@ -747,11 +763,12 @@ impl WeaveApp {
                         self.remember(path);
                     }
                 }),
-                Action::ExportPdf(id, path) => self.export_pdf(id, path),
+                Action::Export(id, format, path) => self.export_copy(id, format, path),
                 Action::Close(ids, quit) => {
                     self.host.prepare_close(&ids);
                     if !self.stop_close_for_background(&ids) {
                         self.close_plan = Some(ClosePlan {
+                            previous: self.host.workspace.active(),
                             ids,
                             index: 0,
                             quit,
@@ -812,6 +829,7 @@ impl WeaveApp {
             return;
         }
         self.print_dialog = None;
+        self.slide_import = None;
         self.cancel_file_dialogs();
         self.receive_generated();
         let ids: Vec<_> = id.map(|id| vec![id]).unwrap_or_else(|| {
@@ -846,6 +864,7 @@ impl WeaveApp {
         self.preferences = false;
         self.about = false;
         self.close_plan = Some(ClosePlan {
+            previous: self.host.workspace.active(),
             ids,
             index: 0,
             quit,
@@ -916,6 +935,11 @@ impl WeaveApp {
                 for id in &plan.ids {
                     self.host.close(*id, true);
                     self.panes.forget(*id);
+                }
+                if let Some(previous) = plan.previous.filter(|id| self.host.workspace.activate(*id))
+                {
+                    self.panes.present(Some(previous));
+                    self.reveal_tab = Some(previous);
                 }
                 self.collapse_panes_after_close();
                 if plan.quit {
@@ -1050,7 +1074,13 @@ impl WeaveApp {
                 }
                 HostRequest::ExportPdf { path } => {
                     if let Some(tab) = current {
-                        self.actions.push_back(Action::ExportPdf(tab, path));
+                        self.actions
+                            .push_back(Action::Export(tab, CopyFormat::Pdf, path));
+                    }
+                }
+                HostRequest::ExportCopy { format, path } => {
+                    if let Some(tab) = current {
+                        self.actions.push_back(Action::Export(tab, format, path));
                     }
                 }
                 HostRequest::Print => self.begin_print(ctx),
@@ -1688,8 +1718,14 @@ impl WeaveApp {
                                                 rect.min,
                                                 rect.max - egui::vec2(28.0, 0.0),
                                             );
+                                            let failure = self
+                                                .recovery
+                                                .as_ref()
+                                                .and_then(|recovery| recovery.failure(id))
+                                                .filter(|_| dirty);
                                             let caption = format!(
-                                                "{}{}",
+                                                "{}{}{}",
+                                                if failure.is_some() { "! " } else { "" },
                                                 short_title(&title),
                                                 if dirty { " •" } else { "" }
                                             );
@@ -1764,7 +1800,10 @@ impl WeaveApp {
                                                 galley,
                                                 ui.visuals().text_color(),
                                             );
-                                            if response.clicked() {
+                                            if response.middle_clicked() {
+                                                self.actions
+                                                    .push_back(Action::Close(vec![id], false));
+                                            } else if response.clicked() {
                                                 self.actions.push_back(Action::Activate(id));
                                             }
                                             response.dnd_set_drag_payload(id);
@@ -1779,7 +1818,13 @@ impl WeaveApp {
                                                         .push_back(Action::Close(vec![id], false));
                                                     ui.close();
                                                 }
-                                                if ui.button(tr("关闭其他标签")).clicked() {
+                                                if ui
+                                                    .add_enabled(
+                                                        self.host.workspace.tabs().len() > 1,
+                                                        egui::Button::new(tr("关闭其他标签")),
+                                                    )
+                                                    .clicked()
+                                                {
                                                     let ids = self
                                                         .host
                                                         .workspace
@@ -1792,6 +1837,13 @@ impl WeaveApp {
                                                         .push_back(Action::Close(ids, false));
                                                     ui.close();
                                                 }
+                                                if let Some(path) = self.host.path(id)
+                                                    && ui.button(tr("复制文件路径")).clicked()
+                                                {
+                                                    ui.ctx().copy_text(path.display().to_string());
+                                                    ui.close();
+                                                }
+                                                ui.separator();
                                                 if ui.button(tr("在右侧打开")).clicked() {
                                                     self.actions.push_back(Action::Split(
                                                         crate::panes::SplitAxis::LeftRight,
@@ -1809,7 +1861,21 @@ impl WeaveApp {
                                                     ui.close();
                                                 }
                                             });
-                                            response.on_hover_text(&title);
+                                            let tooltip = self
+                                                .host
+                                                .path(id)
+                                                .map(|p| p.display().to_string())
+                                                .unwrap_or_else(|| title.clone());
+                                            response.on_hover_text(
+                                                if let Some(message) = failure {
+                                                    format!(
+                                                        "{tooltip}\n{}\n{message}",
+                                                        tr("恢复副本写入失败，请手动保存")
+                                                    )
+                                                } else {
+                                                    tooltip
+                                                },
+                                            );
                                             let close_rect = egui::Rect::from_min_max(
                                                 egui::pos2(rect.right() - 28.0, rect.top()),
                                                 rect.max,
@@ -1862,7 +1928,13 @@ impl WeaveApp {
                         }
                         ui.add_enabled_ui(!self.host.workspace.tabs().is_empty(), |ui| {
                             ui.menu_button(tr("分屏"), |ui| {
-                                if ui.button(tr("左右分屏")).on_hover_text("⌥⌘→").clicked()
+                                if ui
+                                    .button(tr("左右分屏"))
+                                    .on_hover_text(crate::chrome::pane_shortcut(
+                                        ui.ctx(),
+                                        Key::ArrowRight,
+                                    ))
+                                    .clicked()
                                 {
                                     self.actions.push_back(Action::Split(
                                         crate::panes::SplitAxis::LeftRight,
@@ -1871,7 +1943,13 @@ impl WeaveApp {
                                     ));
                                     ui.close();
                                 }
-                                if ui.button(tr("上下分屏")).on_hover_text("⌥⌘↓").clicked()
+                                if ui
+                                    .button(tr("上下分屏"))
+                                    .on_hover_text(crate::chrome::pane_shortcut(
+                                        ui.ctx(),
+                                        Key::ArrowDown,
+                                    ))
+                                    .clicked()
                                 {
                                     self.actions.push_back(Action::Split(
                                         crate::panes::SplitAxis::TopBottom,
@@ -1880,7 +1958,14 @@ impl WeaveApp {
                                     ));
                                     ui.close();
                                 }
-                                if self.panes.is_split() && ui.button(tr("关闭窗格")).clicked()
+                                if self.panes.is_split()
+                                    && ui
+                                        .button(tr("关闭窗格"))
+                                        .on_hover_text(crate::chrome::pane_shortcut(
+                                            ui.ctx(),
+                                            Key::W,
+                                        ))
+                                        .clicked()
                                 {
                                     self.actions
                                         .push_back(Action::ClosePane(self.panes.focused_id()));
@@ -1971,7 +2056,25 @@ impl WeaveApp {
                                 }
                             });
                             ui.add_space(36.0);
-                            ui.label(RichText::new(tr("最近文件")).size(16.0).strong());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(tr("最近文件")).size(16.0).strong());
+                                if !self.settings.recent.is_empty() {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button(tr("清空记录"))
+                                                .on_hover_text(tr(
+                                                    "仅清空最近文件记录，保留磁盘文件",
+                                                ))
+                                                .clicked()
+                                            {
+                                                self.settings.recent.clear();
+                                            }
+                                        },
+                                    );
+                                }
+                            });
                             ui.add_space(12.0);
                             if self.settings.recent.is_empty() {
                                 ui.label(
@@ -2028,6 +2131,16 @@ impl WeaveApp {
                                     egui::FontId::proportional(11.0),
                                     ui.visuals().weak_text_color(),
                                 );
+                                response.context_menu(|ui| {
+                                    if ui.button(tr("复制文件路径")).clicked() {
+                                        ui.ctx().copy_text(path.display().to_string());
+                                        ui.close();
+                                    }
+                                    if ui.button(tr("从最近文件中移除")).clicked() {
+                                        self.settings.recent.retain(|recent| recent != &path);
+                                        ui.close();
+                                    }
+                                });
                                 if response.on_hover_text(path.display().to_string()).clicked() {
                                     self.actions.push_back(Action::Open(path));
                                 }
@@ -2038,6 +2151,34 @@ impl WeaveApp {
             });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.error.is_none()
+            && let Some(import) = &mut self.slide_import
+        {
+            if let std::task::Poll::Ready(result) = import.show(ctx) {
+                let source = import.source.clone();
+                self.slide_import = None;
+                match result.and_then(|file| {
+                    file.map(|file| self.host.import_slides(&source, file))
+                        .transpose()
+                }) {
+                    Ok(Some(id)) => {
+                        self.remember(source);
+                        self.reveal_tab = Some(id);
+                        self.panes.present(Some(id));
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.error = Some(format!(
+                            "{} “{}”\n{error}",
+                            tr("无法打开文件"),
+                            source.display()
+                        ))
+                    }
+                }
+                ctx.request_repaint();
+            }
+            return;
+        }
         if self.error.is_none() && !self.file_dialogs.is_empty() {
             self.file_dialog(ctx);
             return;
@@ -2200,9 +2341,13 @@ impl WeaveApp {
                         ui,
                         tr("Weave Office 上次没有正常退出。以下文档有自动保存的副本："),
                     );
-                    for title in &titles {
-                        ui.label(format!("• {title}"));
-                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(ctx.content_rect().height() * 0.4)
+                        .show(ui, |ui| {
+                            for title in &titles {
+                                ui.label(format!("• {title}"));
+                            }
+                        });
                     let (discard, restore) = dialog::split_footer(
                         ui,
                         |ui| dialog::button(ui, tr("不恢复"), ButtonKind::Destructive),
@@ -2236,9 +2381,16 @@ impl WeaveApp {
                 .show(ctx, |ui| {
                     dialog::prepare(ui);
                     dialog::header(ui, tr("操作未完成"));
-                    dialog::body(ui, &error);
+                    egui::ScrollArea::vertical()
+                        .max_height(ctx.content_rect().height() * 0.5)
+                        .show(ui, |ui| dialog::body(ui, &error));
                     dialog::footer(ui, |ui| {
-                        if dialog::button(ui, tr("确定"), ButtonKind::Primary).clicked() {
+                        if dialog::button(ui, tr("确定"), ButtonKind::Primary).clicked()
+                            || ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, Key::Escape)
+                                    || i.consume_key(egui::Modifiers::NONE, Key::Enter)
+                            })
+                        {
                             self.error = None;
                         }
                     });
@@ -2275,7 +2427,9 @@ impl WeaveApp {
                     if focus_save {
                         save.request_focus();
                     }
-                    choice = if cancel.clicked() {
+                    choice = if cancel.clicked()
+                        || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                    {
                         Some(0)
                     } else if discard.clicked() {
                         Some(1)
@@ -2288,7 +2442,12 @@ impl WeaveApp {
             match choice {
                 Some(0) => {
                     self.close_prompt = None;
-                    self.close_plan = None;
+                    if let Some(previous) = self.close_plan.take().and_then(|plan| plan.previous)
+                        && self.host.workspace.activate(previous)
+                    {
+                        self.panes.present(Some(previous));
+                        self.reveal_tab = Some(previous);
+                    }
                 }
                 Some(1) => {
                     self.close_prompt = None;
@@ -2502,6 +2661,61 @@ impl eframe::App for WeaveApp {
         }
     }
 }
+fn save_options(
+    kind: DocumentKind,
+    title: &str,
+    origin: Option<&Path>,
+    conflict: bool,
+) -> FileDialogOptions {
+    let name = Path::new(title);
+    let keep_name = kind.can_save_to(name) && (origin.is_some() || name.extension().is_some());
+    let mut file_name = if keep_name {
+        title.to_owned()
+    } else {
+        name.with_extension(extension(kind))
+            .to_string_lossy()
+            .into_owned()
+    };
+    if conflict {
+        let stem = name.file_stem().and_then(|s| s.to_str()).unwrap_or(title);
+        let suffix = Path::new(&file_name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{e}"))
+            .unwrap_or_default();
+        file_name = format!("{stem}{}{suffix}", tr("-副本"));
+    }
+    let mut extensions: Vec<String> = kind
+        .save_extensions()
+        .iter()
+        .copied()
+        .map(String::from)
+        .collect();
+    if let Some(ext) = Path::new(&file_name).extension().and_then(|e| e.to_str())
+        && let Some(index) = extensions.iter().position(|e| e.eq_ignore_ascii_case(ext))
+    {
+        extensions.swap(0, index);
+    }
+    FileDialogOptions {
+        title: tr(if conflict {
+            "磁盘上的文件已变更，请另存为"
+        } else {
+            "保存文件"
+        })
+        .into(),
+        file_name,
+        directory: origin
+            .and_then(Path::parent)
+            .filter(|dir| dir.is_dir())
+            .map(Path::to_path_buf),
+        filters: if extensions.is_empty() {
+            Vec::new()
+        } else {
+            vec![(extension(kind).to_uppercase(), extensions)]
+        },
+    }
+}
+
 fn theme_preference(value: &str) -> egui::ThemePreference {
     match value {
         "dark" => egui::ThemePreference::Dark,
@@ -2974,7 +3188,10 @@ mod tests {
             "missing {second_title} in {labels:?}"
         );
         assert_eq!(
-            count("撤销 (⌘Z)"),
+            count(&format!(
+                "撤销 ({})",
+                crate::chrome::shortcut(&ctx, "edit.undo")
+            )),
             2,
             "both editors must paint, labels={labels:?}"
         );
@@ -3399,6 +3616,83 @@ mod tests {
     }
 
     #[test]
+    fn file_menu_routes_only_relevant_export_formats_and_allows_cancel() {
+        for (kind, format, unrelated) in [
+            (DocumentKind::Spreadsheet, CopyFormat::Csv, CopyFormat::Png),
+            (
+                DocumentKind::Spreadsheet,
+                CopyFormat::Html,
+                CopyFormat::Potx,
+            ),
+            (DocumentKind::Presentation, CopyFormat::Png, CopyFormat::Csv),
+            (
+                DocumentKind::Presentation,
+                CopyFormat::Potx,
+                CopyFormat::Html,
+            ),
+        ] {
+            let mut host = Host::default();
+            let id = host.new_document(kind).unwrap();
+            let mut replay = ShellPointerReplay::new(host);
+            replay.draw_chrome = true;
+            replay.frame(Vec::new());
+            replay.frame(Vec::new());
+            replay.click(replay.widget_rect("文件").center());
+            replay.frame(Vec::new());
+            let nodes = &replay
+                .output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes;
+            assert!(
+                !nodes
+                    .iter()
+                    .any(|(_, node)| node.label() == Some(unrelated.title()))
+            );
+            replay.click(replay.widget_rect(format.title()).center());
+            assert!(matches!(replay.app.file_dialogs.front().map(|p| p.purpose),
+                Some(FilePurpose::Export(tab, selected)) if tab == id && selected == format));
+            replay
+                .app
+                .complete_file_dialog(FileDialogResult::Cancelled, &replay.ctx);
+            assert!(replay.app.file_dialogs.is_empty());
+            assert!(replay.app.error.is_none());
+            assert!(replay.app.host.path(id).is_none());
+        }
+    }
+
+    #[test]
+    fn file_menu_reopens_a_recent_document_without_a_file_picker() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("中文 note.md");
+        std::fs::write(&path, "hello").unwrap();
+        let mut host = Host::default();
+        host.new_document(DocumentKind::PlainText).unwrap();
+        let mut replay = ShellPointerReplay::new(host);
+        replay.app.remember(path.clone());
+        replay.draw_chrome = true;
+        replay.frame(Vec::new());
+        replay.frame(Vec::new());
+        replay.click(replay.widget_rect("文件").center());
+        replay.frame(Vec::new());
+        let recent = replay.widget_rect("最近文件").center();
+        replay.move_to(recent);
+        for _ in 0..10 {
+            replay.frame(Vec::new());
+        }
+        replay.click(replay.widget_rect("中文 note.md").center());
+        assert!(replay.app.error.is_none());
+        assert!(replay.app.file_dialogs.is_empty());
+        let tab = replay.app.host.workspace.active().unwrap();
+        assert_eq!(
+            replay.app.host.path(tab),
+            Some(path.canonicalize().unwrap().as_path())
+        );
+    }
+
+    #[test]
     fn editor_modal_disables_shared_file_controls_but_keeps_quit_available() {
         let mut host = Host::default();
         let id = host.new_document(DocumentKind::Text).unwrap();
@@ -3407,7 +3701,10 @@ mod tests {
         replay.draw_chrome = true;
         replay.frame(Vec::new());
         replay.frame(Vec::new());
-        let open = replay.widget_rect("打开 (⌘O)");
+        let open = replay.widget_rect(&format!(
+            "打开 ({})",
+            crate::chrome::shortcut(&replay.ctx, "file.open")
+        ));
         replay.click(open.center());
         assert!(replay.app.file_dialogs.is_empty());
         assert_eq!(replay.app.host.workspace.active(), Some(id));
@@ -3865,6 +4162,115 @@ mod tests {
     }
 
     #[test]
+    fn save_as_preserves_text_names_and_converts_import_formats() {
+        use DocumentKind::*;
+        for (kind, title, suggested) in [
+            (PlainText, ".env", ".env"),
+            (PlainText, "Makefile", "Makefile"),
+            (Markdown, "notes.mdx", "notes.mdx"),
+            (RichText, "page.htm", "page.htm"),
+            (Text, "合同.v2.doc", "合同.v2.docx"),
+            (Spreadsheet, "报价.csv", "报价.xlsx"),
+            (Presentation, "slides.odp", "slides.pptx"),
+            (Presentation, "模板.potx", "模板.pptx"),
+            (Presentation, "show.ppsx", "show.pptx"),
+            (Spreadsheet, "book.xltx", "book.xlsx"),
+            (Text, "contract.dotx", "contract.docx"),
+        ] {
+            let options = save_options(kind, title, Some(Path::new(title)), false);
+            assert_eq!(options.file_name, suggested);
+            assert!(kind.can_save_to(Path::new(&options.file_name)));
+        }
+        assert_eq!(
+            save_options(PlainText, "new", None, false).file_name,
+            "new.txt"
+        );
+        assert_eq!(
+            save_options(PlainText, "new.rs", None, false).file_name,
+            "new.rs"
+        );
+    }
+
+    #[test]
+    fn conflict_offers_save_as_and_cancel_does_not_replace_external_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.mdx");
+        std::fs::write(&file, "first").unwrap();
+        let mut app = test_app(Host::default());
+        let id = app.host.open(&file).unwrap();
+        app.host
+            .active_mut()
+            .unwrap()
+            .editor
+            .command("format.bold", json!({}))
+            .unwrap();
+        std::fs::write(&file, "other application").unwrap();
+        assert!(!app.save(id, false).unwrap());
+        let ctx = egui::Context::default();
+        app.complete_file_dialog(FileDialogResult::Cancelled, &ctx);
+        assert!(app.host.dirty(id));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "other application");
+        assert!(!app.save(id, false).unwrap());
+        let copy = dir.path().join("other.mdx");
+        app.complete_file_dialog(FileDialogResult::Selected(vec![copy.clone()]), &ctx);
+        assert!(!app.host.dirty(id));
+        assert!(std::fs::read_to_string(copy).unwrap().contains("first"));
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "other application");
+    }
+
+    #[test]
+    fn failed_recovery_handoff_keeps_the_previous_copy() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = test_app(Host::default());
+        let id = app.host.new_document(DocumentKind::PlainText).unwrap();
+        let mut old = crate::recovery::Recovery::open(root.path()).unwrap();
+        old.copy(
+            id,
+            DocumentKind::PlainText,
+            "draft.py",
+            None,
+            Box::new(|| Ok(b"print(42)".to_vec())),
+            std::time::Instant::now(),
+        );
+        old.crash();
+        let mut next = test_app(Host::default());
+        next.enable_recovery_in(root.path());
+        let run = next.recovery.as_ref().unwrap();
+        let original = run.found()[0].file.clone();
+        // The destination is a directory, so the worker's atomic rename must fail.
+        std::fs::create_dir(run.dir().join("1.txt")).unwrap();
+        next.restore_recovered();
+        assert!(next.error.is_some());
+        let restored = next.host.documents.values().next().unwrap();
+        let crate::editor::Editor::TextFile(app) = &restored.editor else {
+            panic!("expected code editor")
+        };
+        assert_eq!(app.language_name(), "Python");
+        assert_eq!(std::fs::read(original).unwrap(), b"print(42)");
+        drop(next);
+        let retry = crate::recovery::Recovery::open(root.path()).unwrap();
+        assert_eq!(retry.found().len(), 1);
+    }
+
+    #[test]
+    fn closing_an_inactive_tab_preserves_the_active_document() {
+        let mut host = Host::default();
+        let first = host.new_document(DocumentKind::PlainText).unwrap();
+        let _second = host.new_document(DocumentKind::PlainText).unwrap();
+        let active = host.new_document(DocumentKind::PlainText).unwrap();
+        let mut app = test_app(host);
+        let ctx = egui::Context::default();
+        app.begin_close(Some(first), false);
+        for _ in 0..5 {
+            app.mount_active(&ctx).unwrap();
+            app.advance_close(&ctx);
+        }
+        assert!(app.close_plan.is_none());
+        assert_eq!(app.host.workspace.active(), Some(active));
+        assert!(!app.host.documents.contains_key(&first));
+    }
+
+    #[test]
     fn unsaved_documents_survive_a_crash_and_reopen_as_unsaved() {
         let root = tempfile::tempdir().unwrap();
         let mut host = Host::default();
@@ -3893,7 +4299,7 @@ mod tests {
         app.last_input = std::time::Instant::now() - crate::recovery::IDLE;
         app.autosave(&egui::Context::default());
         let mut recovery = app.recovery.take().unwrap();
-        recovery.flush();
+        recovery.flush().unwrap();
         assert!(recovery.take_errors().is_empty());
         recovery.crash();
 
@@ -3953,7 +4359,7 @@ mod tests {
         assert!(!next.host.dirty(word));
         next.autosave(&egui::Context::default());
         let dir = next.recovery.as_ref().unwrap().dir().to_path_buf();
-        next.recovery.as_mut().unwrap().flush();
+        next.recovery.as_mut().unwrap().flush().unwrap();
         let left: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
@@ -3997,6 +4403,7 @@ mod tests {
             last_input: std::time::Instant::now(),
             close_focus: None,
             error: None,
+            slide_import: None,
             new_picker: false,
             new_anchor: None,
             preferences: false,
@@ -4046,6 +4453,7 @@ mod tests {
     fn sheet_transfer_replaces_old_close_decisions_before_close_or_quit() {
         let (mut app, source, target) = pending_sheet_move();
         app.close_plan = Some(ClosePlan {
+            previous: app.host.workspace.active(),
             ids: vec![source, target],
             index: 2,
             quit: true,
@@ -4071,6 +4479,7 @@ mod tests {
             .command("cell.set", json!({"cell":"A1", "input":"changed"}))
             .unwrap();
         app.close_plan = Some(ClosePlan {
+            previous: app.host.workspace.active(),
             ids: vec![source, target],
             index: 2,
             quit: true,
@@ -4676,8 +5085,14 @@ mod tests {
                     .copied();
                 self.app.shell(ui);
                 if self.draw_chrome {
+                    let extra = self
+                        .app
+                        .host
+                        .active()
+                        .map(|doc| doc.editor.extra_exports())
+                        .unwrap_or_default();
                     let commands = ui
-                        .horizontal(|ui| crate::chrome::toolbar(ui, true, true))
+                        .horizontal(|ui| crate::chrome::draw_toolbar(ui, true, true, true, extra))
                         .inner;
                     self.app.dispatch_requests(ui.ctx(), commands);
                 }
@@ -4754,6 +5169,123 @@ mod tests {
                 self.commands,
             );
         }
+    }
+
+    #[test]
+    fn cancelling_slide_conversion_does_not_block_the_next_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("旧演示.ppt");
+        let second = dir.path().join("note.txt");
+        std::fs::write(&second, "next").unwrap();
+        let mut replay = ShellPointerReplay::new(Host::default());
+        replay.app.slide_import = Some(crate::slide_import::SlideImport::new(
+            first,
+            dir.path().join("never-start"),
+        ));
+        replay
+            .app
+            .actions
+            .push_back(Action::OpenExternal(second.clone()));
+        replay.frame(vec![]);
+        assert!(replay.app.host.workspace.tabs().is_empty());
+        assert!(replay.app.host_dialog_open());
+        replay.frame(vec![shortcut_event(Key::Escape, egui::Modifiers::NONE)]);
+        assert!(replay.app.slide_import.is_none());
+        assert!(replay.app.error.is_none());
+        assert_eq!(
+            replay.app.settings.recent,
+            vec![second.canonicalize().unwrap()]
+        );
+    }
+
+    #[test]
+    fn a_renamed_pptx_opens_natively_without_a_conversion_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("renamed.PPT");
+        std::fs::copy("tests/fixtures/external-origin-slides.pptx", &path).unwrap();
+        let mut app = test_app(Host::default());
+        app.actions.push_back(Action::Open(path));
+        app.process_actions(&egui::Context::default());
+        assert!(app.slide_import.is_none());
+        assert!(app.error.is_none());
+        assert_eq!(app.host.workspace.tabs().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slide_import_needs_confirmation_and_keeps_the_source_out_of_save_and_recovery() {
+        use std::{
+            fs,
+            os::unix::fs::PermissionsExt,
+            time::{Duration, Instant},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("-一份演示 #1.ODP");
+        fs::write(&source, "original").unwrap();
+        let converter = dir.path().join("fake converter");
+        fs::write(
+            &converter,
+            r#"#!/bin/sh
+set -eu
+test -f profile/user/registrymodifications.xcu
+test "$(cat source.odp)" = original
+echo "$PWD" > "$0.started"
+cp "$0.pptx" source.pptx
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&converter, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::copy(
+            "tests/fixtures/external-origin-slides.pptx",
+            converter.with_extension("pptx"),
+        )
+        .unwrap();
+        let marker = converter.with_extension("started");
+        let mut replay = ShellPointerReplay::new(Host::default());
+        replay.app.slide_import = Some(crate::slide_import::SlideImport::new(
+            source.clone(),
+            converter,
+        ));
+        replay.frame(vec![]);
+        replay.frame(vec![]);
+        assert!(!marker.exists());
+        let button = replay.widget_rect("转换并打开");
+        replay.click(button.center());
+        let start = Instant::now();
+        while replay.app.slide_import.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(10));
+            replay.frame(vec![]);
+        }
+        assert_eq!(replay.app.error, None);
+        let temp = fs::read_to_string(&marker).unwrap();
+        assert!(!Path::new(temp.trim()).exists());
+        assert_eq!(replay.app.settings.recent, vec![source.clone()]);
+        let host = &mut replay.app.host;
+        let id = host.workspace.active().unwrap();
+        assert!(host.dirty(id));
+        assert_eq!(host.path(id), None);
+        assert_eq!(host.origin(id), Some(source.as_path()));
+        let title = host.workspace.tab(id).unwrap().title.clone();
+        assert_eq!(title, "-一份演示 #1.pptx");
+        assert!(host.save_as(id, &source).is_err());
+        let copy = dir.path().join("recovery.pptx");
+        let snapshot = host.documents[&id].editor.snapshot().unwrap();
+        fs::write(&copy, snapshot().unwrap()).unwrap();
+        let mut restored = Host::default();
+        let restored_id = restored
+            .restore(DocumentKind::Presentation, &title, &copy, Some(&source))
+            .unwrap();
+        let crate::editor::Editor::Slides(slides) = &restored.documents[&restored_id].editor else {
+            unreachable!()
+        };
+        assert!(slides.session.active().unwrap().path.is_none());
+        assert_eq!(slides.session.active().unwrap().doc.slides.len(), 2);
+        let destination = dir.path().join(&title);
+        host.save_as(id, &destination).unwrap();
+        assert!(!host.dirty(id));
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        assert!(Host::default().open(&destination).is_ok());
     }
 
     #[test]

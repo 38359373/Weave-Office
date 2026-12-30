@@ -8,15 +8,47 @@ use std::{
 };
 use weave_workspace::{CloseResult, DocumentKind, TabId, Workspace};
 
+/// Version observed on open/save. Check only at file operations, never during painting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl FileVersion {
+    fn read(path: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let meta =
+            std::fs::symlink_metadata(path).map_err(|e| format!("{}：{e}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "{}：{}",
+                crate::language::tr("请选择普通文件"),
+                path.display()
+            ));
+        }
+        Ok(Self {
+            modified: meta.modified().map_err(|e| e.to_string())?,
+            len: meta.len(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino()),
+        })
+    }
+}
+
 pub struct Document {
+    version: Option<FileVersion>,
     pub editor: Editor,
     pub file_services: crate::office_files::OfficeFiles,
     pub memory: egui::Memory,
     /// The fonts this tab's editor installed: its part of the shared set ([`crate::font_set`]).
     pub fonts: Option<egui::FontDefinitions>,
-    /// The file a recovered document came from before the crash: the save folder to suggest.
+    /// Source of a recovery or import. Used to choose the initial Save As folder.
     pub origin: Option<PathBuf>,
-    /// Reopened from a recovery copy and not saved since: unsaved whatever the editor says.
+    /// An imported or recovered copy stays unsaved until its first successful save.
     pub recovered: bool,
 }
 #[derive(Default)]
@@ -174,6 +206,7 @@ impl Host {
         self.documents.insert(
             id,
             Document {
+                version: None,
                 editor,
                 file_services,
                 memory: Default::default(),
@@ -189,17 +222,24 @@ impl Host {
     /// Export a copy without changing a source path or saved version. Every open destination
     /// is protected, including the active PDF itself, whose Save operation has different semantics.
     pub fn export_pdf_as(&mut self, id: TabId, path: &Path) -> Result<(), String> {
+        self.export_as(id, path, crate::output::CopyFormat::Pdf)
+    }
+
+    pub fn export_as(
+        &mut self,
+        id: TabId,
+        path: &Path,
+        format: crate::output::CopyFormat,
+    ) -> Result<(), String> {
         self.settle_sheet_transfers()?;
-        if !path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
-        {
-            return Err("请使用 .pdf 格式导出".into());
+        let target = canonical_destination(path)?;
+        if !format.accepts(path) || !format.accepts(&target) {
+            return Err(crate::language::tr("请使用 .{extension} 格式导出")
+                .replace("{extension}", format.extension()));
         }
         let editor = &mut self.documents.get_mut(&id).ok_or("标签不存在")?.editor;
-        let bytes = crate::output::pdf_bytes(editor, crate::output::PdfPurpose::Export)?;
-        self.export_writer()(path, &bytes)?;
+        let bytes = crate::output::copy_bytes(editor, format)?;
+        self.export_writer()(&target, &bytes)?;
         self.sync_dirty();
         Ok(())
     }
@@ -263,6 +303,7 @@ impl Host {
         self.documents.insert(
             id,
             Document {
+                version: None,
                 editor,
                 file_services,
                 memory: Default::default(),
@@ -290,6 +331,8 @@ impl Host {
             self.workspace.activate(id);
             return Ok(id);
         }
+        let version = FileVersion::read(&path)?;
+        crate::slide_import::check_size(&path, version.len)?;
         let kind = match DocumentKind::from_path(&path) {
             Some(kind) => kind,
             // An unknown extension may still be text (a dotfile, a script without an
@@ -298,6 +341,21 @@ impl Host {
             None => return Err("不支持此文件类型".into()),
         };
         let mut editor = Editor::create(kind, Some(&path), &self.clipboard)?;
+        if FileVersion::read(&path)? != version {
+            return Err(crate::language::tr("读取期间文件已变更，请重新打开").into());
+        }
+        // DeckCraft deliberately detaches damaged presentations when it skips a slide
+        // or media. Do not give the repaired copy a writable path again in the shell.
+        if let Editor::Slides(slides) = &editor
+            && slides
+                .session
+                .active()
+                .is_some_and(|doc| doc.path.is_none())
+        {
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            let title = format!("{stem}{}.pptx", crate::language::tr("-副本"));
+            return self.add_copy(kind, &title, Some(&path), editor);
+        }
         let file_services = self.install_services(&mut editor);
         let title = path
             .file_name()
@@ -310,6 +368,7 @@ impl Host {
         self.documents.insert(
             id,
             Document {
+                version: Some(version),
                 editor,
                 file_services,
                 memory: Default::default(),
@@ -348,6 +407,34 @@ impl Host {
         origin: Option<&Path>,
     ) -> Result<TabId, String> {
         let mut editor = Editor::restore(kind, copy, origin, &self.clipboard)?;
+        if origin.is_none()
+            && let Editor::TextFile(app) = &mut editor
+        {
+            app.set_language_for(title);
+        }
+        self.add_copy(kind, title, origin, editor)
+    }
+
+    pub(crate) fn import_slides(
+        &mut self,
+        source: &Path,
+        loaded: deckcraft_engine::cmd::file::LoadedFile,
+    ) -> Result<TabId, String> {
+        let mut session = deckcraft_engine::Session::new();
+        let title = source.with_extension("pptx");
+        let title = title.file_name().ok_or("文件名为空")?.to_string_lossy();
+        deckcraft_engine::cmd::file::add_opened(&mut session, &title, None, loaded.doc);
+        let editor = Editor::slides(session, &self.clipboard);
+        self.add_copy(DocumentKind::Presentation, &title, Some(source), editor)
+    }
+
+    fn add_copy(
+        &mut self,
+        kind: DocumentKind,
+        title: &str,
+        origin: Option<&Path>,
+        mut editor: Editor,
+    ) -> Result<TabId, String> {
         let file_services = self.install_services(&mut editor);
         let id = self
             .workspace
@@ -356,6 +443,7 @@ impl Host {
         self.documents.insert(
             id,
             Document {
+                version: None,
                 editor,
                 file_services,
                 memory: Default::default(),
@@ -370,15 +458,44 @@ impl Host {
     pub fn path(&self, id: TabId) -> Option<&Path> {
         self.workspace.tab(id)?.path.as_deref()
     }
+    pub(crate) fn changed_on_disk(&self, id: TabId) -> bool {
+        self.path(id).is_some_and(|path| {
+            !FileVersion::read(path).is_ok_and(|version| {
+                self.documents.get(&id).and_then(|doc| doc.version) == Some(version)
+            })
+        })
+    }
+
     pub fn save_as(&mut self, id: TabId, path: &Path) -> Result<(), String> {
+        self.save_to(id, path, false)
+    }
+
+    /// Only the native Save As panel can confirm replacing a newer version.
+    pub(crate) fn save_selected(&mut self, id: TabId, path: &Path) -> Result<(), String> {
+        self.save_to(id, path, true)
+    }
+
+    fn save_to(&mut self, id: TabId, path: &Path, confirmed: bool) -> Result<(), String> {
         self.settle_sheet_transfers()?;
         let registry = self.output_paths.clone();
         let mut protected = registry.write().unwrap_or_else(PoisonError::into_inner);
         let kind = self.workspace.tab(id).ok_or("标签不存在")?.kind;
-        if !kind.can_save_to(path) {
+        let selected = path;
+        let path = canonical_destination(selected)?;
+        if !kind.can_save_to(selected) || !kind.can_save_to(&path) {
             return Err(format!("请使用 .{} 格式保存", extension(kind)));
         }
-        let path = canonical_destination(path)?;
+        if !confirmed && self.path(id).is_none() && self.origin(id) == Some(&path) {
+            return Err(crate::language::tr("请为副本选择新的文件名").into());
+        }
+        if !confirmed
+            && self
+                .path(id)
+                .is_some_and(|own| own == selected || own == path)
+            && self.changed_on_disk(id)
+        {
+            return Err(crate::language::tr("磁盘上的文件已变更，请另存为").into());
+        }
         if self
             .workspace
             .tabs()
@@ -389,6 +506,7 @@ impl Host {
         }
         let document = self.documents.get_mut(&id).ok_or("标签不存在")?;
         document.editor.save(&path)?;
+        document.version = FileVersion::read(&path).ok();
         document.recovered = false;
         if self.dirty(id) {
             return Err("仍有未提交的修改，请检查编辑区后重试".into());
@@ -521,8 +639,20 @@ fn looks_like_text_file(path: &Path) -> bool {
         && weave_text_editor::file::looks_like_text(&head)
 }
 fn canonical_destination(path: &Path) -> Result<PathBuf, String> {
-    if path.exists() {
-        return path.canonicalize().map_err(|e| e.to_string());
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            let resolved = path.canonicalize().map_err(|e| e.to_string())?;
+            if !resolved.is_file() {
+                return Err(format!(
+                    "{}：{}",
+                    crate::language::tr("请选择普通文件"),
+                    path.display()
+                ));
+            }
+            return Ok(resolved);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
     }
     let parent = path
         .parent()

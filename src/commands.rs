@@ -5,6 +5,7 @@
 //! save transaction. Unsupported requests retain their original parameters for diagnostics.
 
 use crate::language::UiLanguage;
+use crate::output::CopyFormat;
 use serde_json::Value;
 use std::path::PathBuf;
 use weave_workspace::DocumentKind;
@@ -46,6 +47,10 @@ pub enum HostRequest {
         save_as: bool,
     },
     ExportPdf {
+        path: Option<PathBuf>,
+    },
+    ExportCopy {
+        format: CopyFormat,
         path: Option<PathBuf>,
     },
     Print,
@@ -148,19 +153,35 @@ fn classify_known(id: &str, params: &Value) -> Option<HostRequest> {
                 path: optional_path(params)?,
             }
         }
-        "file.export" | "app.exportDialog" => {
-            // Deck's export command and dialog can produce several formats. Only an explicit
-            // PDF request has the same meaning as the host's PDF-copy action.
-            if params.get("format").and_then(Value::as_str) != Some("pdf")
-                || params
-                    .as_object()
-                    .is_some_and(|p| p.keys().any(|key| key != "path" && key != "format"))
+        "file.export" | "app.exportDialog" | "file.saveTemplate" | "file.exportPng"
+        | "file.exportCsv" | "file.exportHtml" => {
+            // Only route options implemented by the snapshot exporter. Never drop a
+            // range, a non-active sheet, a scale or another explicit engine option.
+            if params
+                .as_object()
+                .is_some_and(|p| p.keys().any(|key| key != "path" && key != "format"))
             {
                 return None;
             }
-            R::ExportPdf {
-                path: optional_path(params)?,
+            let path = optional_path(params)?;
+            let format = match id {
+                "file.exportCsv" => CopyFormat::Csv,
+                "file.exportHtml" => CopyFormat::Html,
+                "file.exportPng" => CopyFormat::Png,
+                "file.saveTemplate" => CopyFormat::Potx,
+                _ => match params.get("format")?.as_str()? {
+                    "pdf" => return Some(R::ExportPdf { path }),
+                    "png" => CopyFormat::Png,
+                    _ => return None,
+                },
+            };
+            if params
+                .get("format")
+                .is_some_and(|value| value.as_str() != Some(format.extension()))
+            {
+                return None;
             }
+            R::ExportCopy { format, path }
         }
         "file.print" | "app.print" | "ui.print" | "print.dialog" | "ui.printSettings" => {
             if params.as_object().is_some_and(|p| !p.is_empty()) {
@@ -601,13 +622,22 @@ mod tests {
             ("file.export", json!({"path":"/tmp/deck.pdf"})),
             (
                 "file.export",
-                json!({"format":"png","path":"/tmp/deck.png"}),
+                json!({"format":"png","slide":2,"path":"/tmp/deck.png"}),
             ),
             ("file.export", json!({"format":"pdf","slides":[0]})),
             ("app.exportDialog", json!({})),
-            ("file.exportCsv", json!({"path":"/tmp/data.csv"})),
-            ("file.exportHtml", json!({"path":"/tmp/data.html"})),
-            ("file.saveTemplate", json!({"path":"/tmp/base.potx"})),
+            (
+                "file.exportCsv",
+                json!({"path":"/tmp/data.csv", "values":true}),
+            ),
+            (
+                "file.exportHtml",
+                json!({"path":"/tmp/data.html","sheet":2}),
+            ),
+            (
+                "file.saveTemplate",
+                json!({"path":"/tmp/base.potx","format":"pptx"}),
+            ),
             ("file.print", json!({"copies":3})),
             ("ui.dialog", json!({"name":"customizeRibbon"})),
             ("create.images", json!({})),

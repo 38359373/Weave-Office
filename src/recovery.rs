@@ -61,11 +61,12 @@ pub struct Found {
 
 enum Task {
     Write {
-        tab: u64,
+        tab: TabId,
         manifest: Manifest,
         snapshot: Snapshot,
     },
-    Remove(u64),
+    Remove(TabId),
+    Flush(mpsc::Sender<()>),
     Stop,
 }
 
@@ -76,6 +77,7 @@ struct TabState {
     last: Option<Instant>,
     /// A copy exists (or has been asked for).
     copied: bool,
+    failure: Option<String>,
 }
 
 /// One run's recovery folder.
@@ -83,11 +85,11 @@ pub struct Recovery {
     dir: PathBuf,
     lock: Option<File>,
     tasks: mpsc::Sender<Task>,
-    errors: mpsc::Receiver<String>,
+    reports: mpsc::Receiver<(TabId, Result<(), String>)>,
     worker: Option<JoinHandle<()>>,
     tabs: HashMap<TabId, TabState>,
     found: Vec<Found>,
-    stale: Vec<PathBuf>,
+    stale: Vec<(PathBuf, File)>,
 }
 
 /// The recovery folder: `WEAVE_RECOVERY_DIR`, or `Recovery` beside the settings file.
@@ -109,19 +111,18 @@ impl Recovery {
     pub fn open(root: &Path) -> std::io::Result<Self> {
         std::fs::create_dir_all(root)?;
         let (found, stale) = previous_runs(root);
-        let stamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let dir = root.join(format!("run-{}-{stamp}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        // A second instance (or a fast restart) must never reuse an existing run.
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("run-{}-", std::process::id()))
+            .tempdir_in(root)?;
+        let dir = dir.keep();
         let lock = File::create(dir.join(LOCK))?;
         lock.try_lock().map_err(|error| match error {
             std::fs::TryLockError::Error(error) => error,
             std::fs::TryLockError::WouldBlock => std::io::Error::other("recovery folder in use"),
         })?;
         let (tasks, receive) = mpsc::channel();
-        let (report, errors) = mpsc::channel();
+        let (report, reports) = mpsc::channel();
         let target = dir.clone();
         let worker = std::thread::Builder::new()
             .name("recovery".into())
@@ -130,7 +131,7 @@ impl Recovery {
             dir,
             lock: Some(lock),
             tasks,
-            errors,
+            reports,
             worker: Some(worker),
             tabs: HashMap::new(),
             found,
@@ -150,9 +151,34 @@ impl Recovery {
 
     /// Delete what previous runs left behind (after its copies were reopened or declined).
     pub fn clear_found(&mut self) {
-        self.found.clear();
-        for dir in std::mem::take(&mut self.stale) {
-            let _ = std::fs::remove_dir_all(dir);
+        // A damaged manifest or a newer format can coexist with a good copy.
+        // The user's choice covers only the documents we actually offered.
+        for found in self.found.drain(..) {
+            if std::fs::remove_file(&found.file).is_ok() {
+                let _ = std::fs::remove_file(found.file.with_extension("json"));
+            }
+        }
+        for (dir, _lock) in std::mem::take(&mut self.stale) {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let Ok(entries) = entries.collect::<Result<Vec<_>, _>>() else {
+                continue;
+            };
+            if entries.iter().all(|entry| {
+                entry.file_type().is_ok_and(|ty| ty.is_file())
+                    && (entry.file_name() == LOCK || manifest_name(&entry.path()))
+            }) {
+                // Only lock files and orphaned manifests remain. Avoid a recursive
+                // deletion so even an unexpected file arriving now is preserved.
+                for entry in entries {
+                    if entry.file_name() != LOCK {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+                let _ = std::fs::remove_file(dir.join(LOCK));
+                let _ = std::fs::remove_dir(dir);
+            }
         }
     }
 
@@ -211,17 +237,24 @@ impl Recovery {
             origin: origin.map(Path::to_path_buf),
             written_ms: 0,
         };
-        let _ = self.tasks.send(Task::Write {
-            tab: tab.get(),
-            manifest,
-            snapshot,
-        });
+        if self
+            .tasks
+            .send(Task::Write {
+                tab,
+                manifest,
+                snapshot,
+            })
+            .is_err()
+        {
+            state.touched = true;
+            state.failure = Some("automatic recovery worker stopped".into());
+        }
     }
 
     /// Remove `tab`'s copy: it was saved, closed or discarded.
     pub fn forget(&mut self, tab: TabId) {
         if self.tabs.remove(&tab).is_some_and(|state| state.copied) {
-            let _ = self.tasks.send(Task::Remove(tab.get()));
+            let _ = self.tasks.send(Task::Remove(tab));
         }
     }
 
@@ -239,22 +272,33 @@ impl Recovery {
     }
 
     /// Errors the recovery thread met since the last call.
-    pub fn take_errors(&self) -> Vec<String> {
-        self.errors.try_iter().collect()
+    pub fn take_errors(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (tab, result) in self.reports.try_iter() {
+            if let Some(state) = self.tabs.get_mut(&tab) {
+                state.failure = result.err();
+                if let Some(message) = &state.failure {
+                    // Retry transient failures even without any further editing.
+                    state.touched = true;
+                    errors.push(message.clone());
+                }
+            }
+        }
+        errors
     }
 
-    /// Wait until every copy and removal asked for so far is on disk.
-    pub fn flush(&mut self) {
-        self.stop_worker();
-        let (tasks, receive) = mpsc::channel();
-        let (report, errors) = mpsc::channel();
-        let target = self.dir.clone();
-        self.worker = std::thread::Builder::new()
-            .name("recovery".into())
-            .spawn(move || work(&target, receive, report))
-            .ok();
-        self.tasks = tasks;
-        self.errors = errors;
+    /// Keep the warning until a write actually succeeds or the tab is saved.
+    pub fn failure(&self, tab: TabId) -> Option<&str> {
+        self.tabs.get(&tab)?.failure.as_deref()
+    }
+
+    /// A barrier in the same queue as writes. Keep the error channel and deduplication
+    /// state alive: recovery must see any failures before it deletes the previous copies.
+    pub fn flush(&self) -> Result<(), String> {
+        let (send, receive) = mpsc::channel();
+        let stopped = || "automatic recovery worker stopped".to_owned();
+        self.tasks.send(Task::Flush(send)).map_err(|_| stopped())?;
+        receive.recv().map_err(|_| stopped())
     }
 
     fn stop_worker(&mut self) {
@@ -277,15 +321,19 @@ impl Drop for Recovery {
     /// A normal exit: nothing needs recovering.
     fn drop(&mut self) {
         self.stop_worker();
-        if !self.dir.as_os_str().is_empty() {
+        if !std::thread::panicking() && !self.dir.as_os_str().is_empty() {
             let _ = std::fs::remove_dir_all(&self.dir);
         }
         self.lock = None;
     }
 }
 
-fn work(dir: &Path, tasks: mpsc::Receiver<Task>, errors: mpsc::Sender<String>) {
-    let mut written: HashMap<u64, u64> = HashMap::new();
+fn work(
+    dir: &Path,
+    tasks: mpsc::Receiver<Task>,
+    reports: mpsc::Sender<(TabId, Result<(), String>)>,
+) {
+    let mut written: HashMap<TabId, u64> = HashMap::new();
     for task in tasks {
         match task {
             Task::Write {
@@ -293,38 +341,48 @@ fn work(dir: &Path, tasks: mpsc::Receiver<Task>, errors: mpsc::Sender<String>) {
                 mut manifest,
                 snapshot,
             } => {
-                let result = snapshot().and_then(|bytes| {
-                    if bytes.len() > MAX_COPY {
-                        return Ok(());
-                    }
-                    let hash = fingerprint(&bytes);
-                    if written.get(&tab) == Some(&hash) {
-                        return Ok(());
-                    }
-                    manifest.written_ms = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    let json = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
-                    let ext = manifest
-                        .document_kind()
-                        .map_or("bin", crate::host::extension);
-                    // The document first: a manifest always names a complete copy.
-                    write_atomically(&dir.join(format!("{tab}.{ext}")), &bytes)?;
-                    write_atomically(&dir.join(format!("{tab}.json")), &json)?;
-                    written.insert(tab, hash);
-                    Ok(())
-                });
-                if let Err(error) = result {
-                    let _ = errors.send(format!("{}: {error}", manifest.title));
-                }
+                let id = tab.get();
+                // A broken serializer must not stop recovery for the other tabs.
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(snapshot))
+                    .unwrap_or_else(|_| Err("could not serialize recovery copy".into()))
+                    .and_then(|bytes| {
+                        if bytes.len() > MAX_COPY {
+                            return Err(format!("recovery copy exceeds {} MiB", MAX_COPY >> 20));
+                        }
+                        let hash = fingerprint(&bytes);
+                        if written.get(&tab) == Some(&hash) {
+                            return Ok(());
+                        }
+                        manifest.written_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis() as u64;
+                        let json =
+                            serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
+                        let ext = manifest
+                            .document_kind()
+                            .map_or("bin", crate::host::extension);
+                        // The document first: a manifest always names a complete copy.
+                        write_atomically(&dir.join(format!("{id}.{ext}")), &bytes)?;
+                        write_atomically(&dir.join(format!("{id}.json")), &json)?;
+                        written.insert(tab, hash);
+                        Ok(())
+                    });
+                let _ = reports.send((
+                    tab,
+                    result.map_err(|error| format!("{}: {error}", manifest.title)),
+                ));
+            }
+            Task::Flush(done) => {
+                let _ = done.send(());
             }
             Task::Remove(tab) => {
+                let id = tab.get();
                 written.remove(&tab);
-                let _ = std::fs::remove_file(dir.join(format!("{tab}.json")));
+                let _ = std::fs::remove_file(dir.join(format!("{id}.json")));
                 for kind in kinds() {
                     let ext = crate::host::extension(kind);
-                    let _ = std::fs::remove_file(dir.join(format!("{tab}.{ext}")));
+                    let _ = std::fs::remove_file(dir.join(format!("{id}.{ext}")));
                 }
             }
             Task::Stop => break,
@@ -349,8 +407,16 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn manifest_name(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "json")
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| stem.parse::<u64>().is_ok())
+}
+
 /// The copies left by runs that are no longer running (their lock is free), and their folders.
-fn previous_runs(root: &Path) -> (Vec<Found>, Vec<PathBuf>) {
+fn previous_runs(root: &Path) -> (Vec<Found>, Vec<(PathBuf, File)>) {
     let mut found = Vec::new();
     let mut stale = Vec::new();
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -358,24 +424,41 @@ fn previous_runs(root: &Path) -> (Vec<Found>, Vec<PathBuf>) {
     };
     for entry in entries.flatten() {
         let dir = entry.path();
-        if !dir.is_dir() || !entry.file_name().to_string_lossy().starts_with("run-") {
+        if !entry.file_type().is_ok_and(|ty| ty.is_dir())
+            || !entry.file_name().to_string_lossy().starts_with("run-")
+        {
             continue;
         }
         // A running instance holds its lock; leave its folder alone.
-        if let Ok(lock) = File::options()
+        // Hold the lock until the user has decided, including while copying. An
+        // inaccessible lock is not proof that another instance has finished.
+        if dir
+            .join(LOCK)
+            .symlink_metadata()
+            .is_ok_and(|info| !info.is_file())
+        {
+            continue;
+        }
+        let Ok(lock) = File::options()
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(dir.join(LOCK))
-        {
-            if lock.try_lock().is_err() {
-                continue;
-            }
+        else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
         }
         if let Ok(files) = std::fs::read_dir(&dir) {
             for file in files.flatten() {
                 let path = file.path();
-                if path.extension().is_none_or(|ext| ext != "json") {
+                if !manifest_name(&path)
+                    || !file
+                        .metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() <= 1 << 20)
+                {
                     continue;
                 }
                 let Some(manifest) = std::fs::read(&path)
@@ -388,7 +471,10 @@ fn previous_runs(root: &Path) -> (Vec<Found>, Vec<PathBuf>) {
                     continue;
                 };
                 let document = path.with_extension(crate::host::extension(kind));
-                if document.is_file() {
+                if document
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() <= MAX_COPY as u64)
+                {
                     found.push(Found {
                         manifest,
                         file: document,
@@ -396,7 +482,7 @@ fn previous_runs(root: &Path) -> (Vec<Found>, Vec<PathBuf>) {
                 }
             }
         }
-        stale.push(dir);
+        stale.push((dir, lock));
     }
     found.sort_by_key(|found| found.manifest.written_ms);
     (found, stale)

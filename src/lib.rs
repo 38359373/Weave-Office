@@ -18,5 +18,6 @@ pub mod panes;
 pub mod printing;
 pub mod recovery;
 mod sheet_transfer;
+mod slide_import;
 pub mod theme;
 pub mod ui_fonts;

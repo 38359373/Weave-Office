@@ -51,13 +51,15 @@ Most of us bounce between a word processor, a spreadsheet, a slide tool, a PDF r
 
 | Kind | Opens | New files saved as | Editor |
 |---|---|---|---|
-| Documents | `.docx` `.docm` `.doc` `.odt` `.rtf` | `.docx` | WordCraft engine |
-| Spreadsheets | `.xlsx` `.xlsm` `.xls` `.ods` `.csv` | `.xlsx` | GridCraft engine |
-| Presentations | `.pptx` `.pptm` `.ppt` `.odp` | `.pptx` | DeckCraft engine |
+| Documents | `.docx` `.docm` `.dotx` `.doc` `.odt` `.rtf` | `.docx` | WordCraft engine |
+| Spreadsheets | `.xlsx` `.xlsm` `.xltx` `.xls` `.ods` `.csv` | `.xlsx` | GridCraft engine |
+| Presentations | `.pptx` `.pptm` `.potx` `.ppsx` | `.pptx` | DeckCraft engine |
 | PDF | `.pdf` | `.pdf` | PdfCraft engine |
 | Markdown | `.md` `.markdown` `.mdx` and more | `.md` | Built in (`crates/text-editor`) |
 | Plain text and code | 20+ languages, plus unknown extensions whose content is text | `.txt` `.json` `.yaml` `.toml` `.xml` `.sql` `.sh` `.py` `.js` `.ts` `.css` `.go` `.rs` | Built in (`crates/text-editor`) |
-| Rich text (HTML) | `.html` `.htm` `.xhtml` | `.html` | Built in (`crates/rich-editor`), in development |
+| Rich text (HTML) | `.html` `.htm` `.xhtml` `.shtml` | `.html` | Built in (`crates/rich-editor`), in development |
+
+**Older presentations** For `.ppt` and `.odp`, the desktop app asks before launching a locally installed LibreOffice. Choose **Convert and open** to create a temporary PPTX copy. The original stays unchanged and you choose where to save the copy. Layout and animations may differ. Only convert files you trust. Input and output are each limited to 256 MB, with a two-minute timeout. For a custom installation, set `WEAVE_SOFFICE` to the absolute path of the `soffice` executable. Other formats and the CLI work without LibreOffice.
 
 The **＋** button on the tab bar opens the New panel, grouped into Office documents (documents, presentations, spreadsheets, PDF), Text & web (Markdown, plain text, rich text) and Code & data (JSON, YAML, TOML, XML, SQL, Shell, Python, JavaScript, TypeScript, CSS, Go, Rust). Every format in it can be edited and saved back in the same format.
 
@@ -72,6 +74,9 @@ All four run in a single process and share one host:
 
 - **Unified ribbon:** the host draws the ribbon's tab row for every editor; each editor draws only its own commands, so switching file types feels the same.
 - **Unified fonts:** open fonts ship once and system fonts are scanned once; all editors share one set of UI fonts, so switching tabs no longer reloads fonts.
+- **Recent files and tabs.** Reopen a document from File → Recent files. Matching names show their folders. Remove one entry or clear the history on the start page without deleting files. Middle-click a tab to close it or right-click to copy its path.
+- **Saving changes.** If another program changes or deletes the original, Save offers to write a copy. When a recovery write fails, hover over the tab marked `!` for details.
+- **Exporting copies.** From File, export the active sheet as CSV or HTML, the current slide as PNG or the presentation as a POTX template. Exports include the latest edits and leave the source document and its unsaved state intact.
 - **Autosave and crash recovery:** the host periodically writes unsaved changes to a recovery folder; after an unexpected quit, relaunch and get them back.
 - **Unified files and dialogs:** open, save and folder pickers use the native OS panels; confirmations, errors, settings and printing are Weave's own. While a dialog is open, tabs can't be switched or closed by accident, and files opened from outside wait in a queue.
 - **Split view:** show open documents side by side, one above another, or in nested panes within one window; drag the divider to resize. Use the Split menu next to the tab bar, the tab's right-click menu (Open to the Right / Open Below), or ⌘⌥→ / ⌘⌥↓ (Ctrl+Alt on Windows and Linux); ⌘⌥W closes the focused pane without closing its document.
@@ -91,12 +96,14 @@ All four run in a single process and share one host:
 
 - **Syntax highlighting:** Rust, JavaScript, TypeScript, Python, Go, C/C++, C#, Java, Kotlin, Swift, PHP, Ruby, Lua, Shell, PowerShell, SQL, Dockerfile, Makefile, JSON, YAML, TOML, INI, HTML, CSS and more.
 - **Editing tools:** line numbers, find and replace, search in folder, go to line, line commands (move, duplicate, delete, join), sort, de-duplicate, change case, trim trailing whitespace, convert indentation, and **JSON formatting**.
+- **Search and replace.** Folder searches, tags and backlinks update in the background and include unsaved changes to the current file. Find indexes the first 100,000 matches for navigation. Even when the counter shows `100000+`, Replace all covers every match. If the result exceeds the text size limit, the original stays intact.
 - **Keeps your encoding:** files are written back in their original encoding (including GBK, UTF-16 and BOMs) and line endings; a file you didn't change is saved byte for byte. Files with an unknown extension but text content open as plain text.
 
 ### Rich-text editor (in development)
 
 A WYSIWYG HTML editor for laying out articles, in the spirit of WeChat article editors such as 135 Editor:
 
+- **Printing and PDF export** include unsaved text and local images referenced by relative paths inside the document folder.
 - **Open any HTML file** and switch between the **design view** (the laid-out page) and the **source view** (highlighted HTML). Both always agree.
 - **Edit in the design view:** click to place the caret, drag or Shift-click to select, double-click for a word, triple-click for a paragraph, with input-method support. Copy carries HTML and plain text; paste keeps inline styles and drops scripts.
 - **Home tab:** paragraph style, size, bold, italic, underline, strikethrough, text and highlight colors, clear formatting, alignment, line spacing and first-line indent.

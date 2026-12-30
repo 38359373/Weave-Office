@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 skrifa = "0.44"
 tempfile = "3"
+url = "2"
 arboard = "3.7"
 rfd = "0.17.2"
 weave-workspace = { path = "crates/workspace" }
@@ -49,6 +50,9 @@ pdfcraft-engine = { path = "vendor/pdfcraft/crates/engine" }
 pdfcraft-print = { path = "vendor/pdfcraft/crates/print" }
 pdfcraft-platform = { path = "vendor/pdfcraft/crates/platform" }
 craft-quit = { git = "https://github.com/storytold/craft-libs", rev = "c5a1cbfb5f9049f9270955caffb5bee5997aebf7", features = ["egui"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 fmv-macos-events = "=0.1.0"
