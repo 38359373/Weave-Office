@@ -5005,6 +5005,7 @@ dependencies = [
  "serde_json",
  "skrifa 0.44.0",
  "sys-locale",
+ "tiny-skia",
  "toml",
  "unicode-bidi",
  "wasm-bindgen",
@@ -8036,6 +8037,7 @@ dependencies = [
  "pdfcraft-automation",
  "serde_json",
  "tempfile",
+ "weave-pdf-backend",
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-render",
@@ -8050,6 +8052,7 @@ name = "weave-office"
 version = "0.1.2"
 dependencies = [
  "arboard",
+ "base64 0.22.1",
  "craft-quit",
  "deckcraft-engine",
  "deckcraft-fonts",
@@ -8059,6 +8062,7 @@ dependencies = [
  "gridcraft-engine",
  "gridcraft-pdf",
  "gridcraft-ui-egui",
+ "image",
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
@@ -8067,7 +8071,9 @@ dependencies = [
  "pdfcraft-fonts",
  "pdfcraft-platform",
  "pdfcraft-print",
+ "pdfcraft-render",
  "pdfcraft-ui-egui",
+ "png 0.18.1",
  "rfd",
  "serde",
  "serde_json",
@@ -8076,6 +8082,7 @@ dependencies = [
  "url",
  "weave-cli",
  "weave-font-assets",
+ "weave-pdf-backend",
  "weave-ribbon",
  "weave-rich-editor",
  "weave-system-fonts",
@@ -8094,6 +8101,7 @@ dependencies = [
 name = "weave-pdf-backend"
 version = "0.1.0"
 dependencies = [
+ "gridcraft-engine",
  "pdfcraft-engine",
 ]
 

@@ -49,6 +49,7 @@ pub enum HostRequest {
     ExportPdf {
         path: Option<PathBuf>,
     },
+    ExportPages(crate::page_export::Mode),
     ExportCopy {
         format: CopyFormat,
         path: Option<PathBuf>,
@@ -138,6 +139,49 @@ fn classify_known(id: &str, params: &Value) -> Option<HostRequest> {
                 path: optional_path(params)?,
                 save_as: id != "file.save",
             }
+        }
+        // The PDF conversion panel and the File menu use the same checked exports.
+        "export.docx" | "export.xlsx" | "export.pptx" | "export.html" | "export.rtf"
+        | "export.markdown"
+            if params.is_null() =>
+        {
+            R::ExportCopy {
+                format: if id == "export.markdown" {
+                    CopyFormat::Markdown
+                } else {
+                    CopyFormat::from_export_extension(id.strip_prefix("export.")?)?
+                },
+                path: None,
+            }
+        }
+        "export.image" | "export.long_image" | "export.page_pdfs" if params.is_null() => {
+            use crate::page_export::Mode;
+            R::ExportPages(match id {
+                "export.image" => Mode::Images,
+                "export.long_image" => Mode::Long,
+                _ => Mode::Pdfs,
+            })
+        }
+        "weave.export_format"
+            if params
+                .as_object()
+                .is_some_and(|p| p.keys().all(|k| k == "format" || k == "path")) =>
+        {
+            let format = CopyFormat::from_export_extension(params.get("format")?.as_str()?)?;
+            R::ExportCopy {
+                format,
+                path: optional_path(params)?,
+            }
+        }
+        "weave.export_long" | "weave.export_pages" | "weave.export_page_pdfs"
+            if params.is_null() || params == &serde_json::json!({}) =>
+        {
+            use crate::page_export::Mode;
+            R::ExportPages(match id {
+                "weave.export_long" => Mode::Long,
+                "weave.export_pages" => Mode::Images,
+                _ => Mode::Pdfs,
+            })
         }
         "file.exportPdf" | "file.export_pdf" | "file.printPdf" | "file.share" => {
             if params

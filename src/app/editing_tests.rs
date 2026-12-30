@@ -115,7 +115,7 @@ impl Running {
         let bounds = update
             .nodes
             .iter()
-            .find(|(_, node)| node.label() == Some(label))?
+            .find(|(_, node)| node.label().or_else(|| node.value()) == Some(label))?
             .1
             .bounds()?;
         Some(egui::Rect::from_min_max(
@@ -132,7 +132,7 @@ impl Running {
             .map(|u| {
                 u.nodes
                     .iter()
-                    .filter_map(|(_, n)| n.label().map(str::to_owned))
+                    .filter_map(|(_, n)| n.label().or_else(|| n.value()).map(str::to_owned))
                     .collect()
             })
             .unwrap_or_default()
@@ -268,9 +268,7 @@ fn every_editors_ribbon_buttons_take_clicks_next_to_a_presentation() {
     } else {
         "顺时针旋转视图 (Ctrl+Shift++)"
     };
-    let button = running
-        .widget(rotate_label)
-        .expect("PDF shows Rotate View");
+    let button = running.widget(rotate_label).expect("PDF shows Rotate View");
     running.click(button.center());
     let crate::editor::Editor::Pdf(pdf) = running.editor(id) else {
         panic!("PDF")
@@ -320,4 +318,176 @@ fn a_spreadsheets_ribbon_takes_clicks_after_switching_back_from_a_new_presentati
     let button = running.widget(SHEET_BOLD).expect("Bold");
     running.click(button.center());
     assert!(running.editor(sheet).history_available().0);
+}
+
+impl Running {
+    fn press_key(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+        for pressed in [true, false] {
+            self.pass(vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed,
+                    repeat: false,
+                    modifiers,
+                },
+            ]);
+        }
+        self.idle(4);
+    }
+    fn click_label(&mut self, label: &str) {
+        let bounds = self
+            .widget(label)
+            .unwrap_or_else(|| panic!("missing {label:?} in {:?}", self.labels()));
+        self.click(bounds.center());
+    }
+}
+
+#[test]
+fn page_export_is_available_from_each_paged_editor_and_cancel_keeps_the_tab() {
+    for kind in [
+        DocumentKind::Text,
+        DocumentKind::Presentation,
+        DocumentKind::Pdf,
+    ] {
+        let (mut running, id) = Running::new(kind);
+        let dirty = running.app.host.dirty(id);
+        running.click_label("导出图片");
+        assert!(running.app.page_export.is_some(), "{kind:?}");
+        running.click_label("合成长图");
+        assert!(running.widget("保存长图…").is_some());
+        running.click_label("逐页 PDF");
+        assert!(running.widget("保存长图…").is_none());
+        running.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(running.app.page_export.is_none());
+        assert_eq!(running.app.host.workspace.active(), Some(id));
+        assert_eq!(running.app.host.dirty(id), dirty);
+    }
+}
+
+#[test]
+fn markdown_task_click_survives_pointer_release_and_uses_document_history() {
+    let (mut running, id) = Running::new(DocumentKind::Markdown);
+    running.type_text("Plan\n\n- [ ] Check\n- [ ] Deliver");
+    running.press_key(egui::Key::ArrowUp, egui::Modifiers::COMMAND);
+    running.click_label("Check");
+    let checked = |r: &mut Running| {
+        let crate::editor::Editor::TextFile(app) = r.editor(id) else {
+            panic!("Markdown")
+        };
+        assert!(app.text().contains("- [ ] Deliver"));
+        app.text().contains("- [x] Check")
+    };
+    assert!(checked(&mut running));
+    running.press_key(egui::Key::Z, egui::Modifiers::COMMAND);
+    assert!(!checked(&mut running));
+    running.press_key(
+        egui::Key::Z,
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    );
+    assert!(checked(&mut running));
+}
+
+#[test]
+fn word_find_can_step_both_ways_without_refocusing_the_query() {
+    let (mut running, id) = Running::new(DocumentKind::Text);
+    running.type_text("Review one. Review two. Review three.");
+    running.press_key(egui::Key::F, egui::Modifiers::COMMAND);
+    running.type_text("Review");
+    let current = |r: &mut Running| {
+        let crate::editor::Editor::Word(word) = r.editor(id) else {
+            panic!("Word")
+        };
+        assert_eq!(word.session.find.results.len(), 3);
+        assert_eq!(word.session.selected_text(), "Review");
+        word.session.find.current
+    };
+    assert_eq!(current(&mut running), 0);
+    running.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(current(&mut running), 1);
+    running.press_key(egui::Key::Enter, egui::Modifiers::SHIFT);
+    assert_eq!(current(&mut running), 0);
+}
+
+#[test]
+fn pdf_keyboard_history_and_find_field_have_separate_undo_targets() {
+    let (mut running, id) = Running::new(DocumentKind::Pdf);
+    let crate::editor::Editor::Pdf(app) = running.editor(id) else {
+        panic!("PDF")
+    };
+    assert!(
+        app.apply_edit(
+            pdfcraft_ui_egui::fill_sign::typed_signature_at(
+                0,
+                [100., 150.],
+                "Sample",
+                18.,
+                0,
+                "Test"
+            )
+            .unwrap()
+        )
+    );
+    let marks = |r: &mut Running| {
+        let crate::editor::Editor::Pdf(pdf) = r.editor(id) else {
+            panic!("PDF")
+        };
+        pdf.session
+            .get(pdf.active_ids().unwrap().1)
+            .unwrap()
+            .info
+            .annotations
+            .len()
+    };
+    running.idle(5);
+    assert_eq!(marks(&mut running), 1);
+    running.press_key(egui::Key::Z, egui::Modifiers::COMMAND);
+    assert_eq!(marks(&mut running), 0);
+    running.press_key(
+        egui::Key::Z,
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+    );
+    assert_eq!(marks(&mut running), 1);
+    running.press_key(egui::Key::F, egui::Modifiers::COMMAND);
+    running.type_text("test");
+    assert!(running.ctx.text_edit_focused());
+    running.press_key(egui::Key::Z, egui::Modifiers::COMMAND);
+    assert_eq!(marks(&mut running), 1);
+}
+
+#[test]
+fn design_find_replaces_only_visible_words_and_undo_restores_the_original_html() {
+    let original = r#"<html><head><title>Wed review</title></head><body><p><strong>Wed</strong> review</p><p><a href="Wed review">Wed</a> review</p><p style="display:none">Wed review</p><script>let s='Wed review'</script></body></html>"#;
+    let (mut running, id) = Running::new(DocumentKind::RichText);
+    let crate::editor::Editor::Rich(app) = running.editor(id) else {
+        panic!("HTML")
+    };
+    **app = weave_rich_editor::RichApp::from_bytes("article.html", original.as_bytes()).unwrap();
+    running.idle(6);
+    let cmd = egui::Modifiers::COMMAND;
+    running.press_key(egui::Key::F, cmd | egui::Modifiers::ALT);
+    running.type_text("Wed review");
+    assert!(running.widget("1 / 2").is_some(), "{:?}", running.labels());
+    running.press_key(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(running.widget("2 / 2").is_some());
+    running.press_key(egui::Key::Enter, egui::Modifiers::SHIFT);
+    assert!(running.widget("1 / 2").is_some());
+    let next = running.widget("替换当前").unwrap();
+    running.click(egui::pos2(next.left() - 24., next.center().y));
+    running.type_text("Monday review");
+    running.click_label("全部替换");
+    let text = |run: &mut Running| {
+        let crate::editor::Editor::Rich(app) = run.editor(id) else {
+            panic!("HTML")
+        };
+        app.text().to_owned()
+    };
+    let revised = original.replace(">Wed</", ">Monday</");
+    assert_eq!(text(&mut running), revised);
+    running.press_key(egui::Key::Escape, egui::Modifiers::NONE);
+    running.press_key(egui::Key::Z, cmd);
+    assert_eq!(text(&mut running), original);
+    running.press_key(egui::Key::Z, cmd | egui::Modifiers::SHIFT);
+    assert_eq!(text(&mut running), revised);
 }

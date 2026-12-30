@@ -78,6 +78,8 @@ pub struct WeaveApp {
     _native_menu: crate::native_file_panel::AppMenu,
     pub host: Host,
     mounted: Option<TabId>,
+    /// A show can start in an already-fullscreen window. Restore only our own transition.
+    fullscreen_before_show: Option<bool>,
     panes: crate::panes::Panes,
     actions: VecDeque<Action>,
     close_plan: Option<ClosePlan>,
@@ -91,6 +93,7 @@ pub struct WeaveApp {
     close_focus: Option<TabId>,
     error: Option<String>,
     slide_import: Option<crate::slide_import::SlideImport>,
+    page_export: Option<crate::page_export::PageDialog>,
     new_picker: bool,
     new_anchor: Option<crate::new_document::Anchor>,
     preferences: bool,
@@ -118,6 +121,7 @@ impl WeaveApp {
     fn blocking_dialog_open(&self) -> bool {
         self.restore_prompt
             || self.slide_import.is_some()
+            || self.page_export.is_some()
             || self.close_plan.is_some()
             || self.preferences
             || self.error.is_some()
@@ -149,8 +153,9 @@ impl WeaveApp {
         cc.egui_ctx.set_fonts(shell_fonts);
         Self {
             _native_menu: crate::native_file_panel::install_app_menu(&cc.egui_ctx),
-            host: Host::default(),
+            host: Host::desktop(),
             mounted: None,
+            fullscreen_before_show: None,
             panes: crate::panes::Panes::default(),
             actions: files.into_iter().map(Action::Open).collect(),
             close_plan: None,
@@ -161,6 +166,7 @@ impl WeaveApp {
             close_focus: None,
             error: None,
             slide_import: None,
+            page_export: None,
             new_picker: false,
             new_anchor: None,
             preferences: false,
@@ -391,7 +397,12 @@ impl WeaveApp {
             .unwrap_or(&tab.title);
         let ext = format.extension();
         let options = FileDialogOptions {
-            title: format.title().into(),
+            title: if format == CopyFormat::Html && tab.kind != DocumentKind::Spreadsheet {
+                "HTML (.html)"
+            } else {
+                format.title()
+            }
+            .into(),
             file_name: tr("{stem}-导出.{ext}")
                 .replace("{ext}", ext)
                 .replace("{stem}", stem),
@@ -688,6 +699,7 @@ impl WeaveApp {
             && self.file_dialogs.is_empty()
             && self.error.is_none()
             && self.slide_import.is_none()
+            && self.page_export.is_none()
             && !self.restore_prompt
         {
             let Some(action) = self.actions.pop_front() else {
@@ -828,6 +840,10 @@ impl WeaveApp {
         {
             return;
         }
+        if self.page_export.as_ref().is_some_and(|d| !d.can_close()) {
+            return;
+        }
+        self.page_export = None;
         self.print_dialog = None;
         self.slide_import = None;
         self.cancel_file_dialogs();
@@ -1081,6 +1097,14 @@ impl WeaveApp {
                 HostRequest::ExportCopy { format, path } => {
                     if let Some(tab) = current {
                         self.actions.push_back(Action::Export(tab, format, path));
+                    }
+                }
+                HostRequest::ExportPages(mode) => {
+                    if let Some(tab) = current {
+                        match crate::page_export::PageDialog::new(&mut self.host, tab, mode) {
+                            Ok(dialog) => self.page_export = Some(dialog),
+                            Err(error) => self.error = Some(error),
+                        }
                     }
                 }
                 HostRequest::Print => self.begin_print(ctx),
@@ -2152,6 +2176,15 @@ impl WeaveApp {
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
         if self.error.is_none()
+            && let Some(dialog) = &mut self.page_export
+        {
+            if dialog.show(ctx, &self.host) {
+                self.page_export = None;
+                ctx.request_repaint();
+            }
+            return;
+        }
+        if self.error.is_none()
             && let Some(import) = &mut self.slide_import
         {
             if let std::task::Poll::Ready(result) = import.show(ctx) {
@@ -2257,12 +2290,11 @@ impl WeaveApp {
                                 }
                             });
                             ui.label(tr("界面缩放"));
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut self.settings.scale, 0.75..=2.0)
-                                        .suffix("×"),
-                                )
-                                .changed()
+                            if crate::theme::slider(
+                                ui,
+                                egui::Slider::new(&mut self.settings.scale, 0.75..=2.0).suffix("×"),
+                            )
+                            .changed()
                             {
                                 ctx.set_zoom_factor(self.settings.scale);
                             }
@@ -2492,6 +2524,16 @@ impl eframe::App for WeaveApp {
                 self.control_click = false;
             }
         }
+        // The active signing surface gets first refusal. A photo dropped on it
+        // belongs in the preview, never in the recent files list.
+        if !raw.dropped_files.is_empty()
+            && !self.host_dialog_open()
+            && self.live_editor()
+            && let Some(document) = self.host.active_mut()
+            && let crate::editor::Editor::Pdf(app) = &mut document.editor
+        {
+            app.hosted_drop_marks(raw);
+        }
         for file in std::mem::take(&mut raw.dropped_files) {
             self.actions
                 .push_back(Action::OpenExternal(file.path().to_path_buf()));
@@ -2576,15 +2618,31 @@ impl eframe::App for WeaveApp {
             crate::theme::style(&ctx).visuals.panel_fill,
         );
         self.advance_close(&ctx);
-        let bar = self.shell(ui);
-        #[cfg(target_os = "macos")]
-        frame.set_traffic_lights_position(&ctx, bar.y_range(), bar.left() + 12.0);
-        #[cfg(not(target_os = "macos"))]
-        let _ = (frame, bar);
+        let presenting = self.live_editor() && self.host.active().is_some_and(|d| {
+            matches!(&d.editor, crate::editor::Editor::Slides(app) if app.hosted_fullscreen_show())
+        });
+        if presenting {
+            if self.fullscreen_before_show.is_none() {
+                let was_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                self.fullscreen_before_show = Some(was_fullscreen);
+                if !was_fullscreen {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                }
+            }
+        } else {
+            if self.fullscreen_before_show.take() == Some(false) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            }
+            let bar = self.shell(ui);
+            #[cfg(target_os = "macos")]
+            frame.set_traffic_lights_position(&ctx, bar.y_range(), bar.left() + 12.0);
+            #[cfg(not(target_os = "macos"))]
+            let _ = (frame, bar);
+        }
         let blocked = self.host_dialog_open();
         let mut row_commands = Vec::new();
         ui.add_enabled_ui(!self.blocking_dialog_open(), |ui| {
-            if self.panes.is_split() {
+            if self.panes.is_split() && !presenting {
                 row_commands = self.show_split(ui, blocked);
             } else if self.mounted != self.host.workspace.active() {
                 egui::CentralPanel::default()
@@ -4394,6 +4452,7 @@ mod tests {
             _native_menu: crate::native_file_panel::AppMenu::default(),
             host,
             mounted,
+            fullscreen_before_show: None,
             panes: crate::panes::Panes::default(),
             actions: VecDeque::new(),
             close_plan: None,
@@ -4404,6 +4463,7 @@ mod tests {
             close_focus: None,
             error: None,
             slide_import: None,
+            page_export: None,
             new_picker: false,
             new_anchor: None,
             preferences: false,

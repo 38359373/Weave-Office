@@ -65,6 +65,11 @@ pub fn style(ctx: &egui::Context) -> egui::Style {
     // Keep per-widget selection colors effective (white text on the accent fill).
     visuals.override_text_color = None;
     visuals.weak_text_color = Some(muted);
+    visuals.error_fg_color = if dark {
+        Color32::from_rgb(255, 142, 135)
+    } else {
+        Color32::from_rgb(179, 34, 36)
+    };
     visuals.panel_fill = panel;
     visuals.window_fill = surface;
     visuals.window_stroke = Stroke::new(1.0, border);
@@ -104,6 +109,30 @@ pub fn style(ctx: &egui::Context) -> egui::Style {
     widgets.active.corner_radius = CornerRadius::same(3);
     widgets.open = widgets.hovered;
     style
+}
+
+/// egui uses the inactive control background for both the rail and the
+/// handle. Our flat buttons match the surface, so give sliders a local track.
+pub fn slider(ui: &mut egui::Ui, slider: egui::Slider<'_>) -> egui::Response {
+    ui.scope(|ui| {
+        let visuals = ui.visuals_mut();
+        visuals.widgets.inactive.bg_fill = visuals.widgets.active.bg_fill;
+        // A dialog may use a subtle highlight for selected text options.
+        // Keep the filled part distinguishable from the empty track.
+        visuals.selection.bg_fill = if visuals.dark_mode {
+            ACCENT_LIGHT
+        } else {
+            ACCENT
+        };
+        visuals.selection.stroke.color = Color32::WHITE;
+        ui.spacing_mut().slider_rail_height = 5.;
+        ui.add(
+            slider
+                .trailing_fill(true)
+                .handle_shape(egui::style::HandleShape::Circle),
+        )
+    })
+    .inner
 }
 
 pub fn surface_frame(ctx: &egui::Context) -> Frame {

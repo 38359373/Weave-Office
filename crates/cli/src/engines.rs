@@ -541,23 +541,36 @@ impl Doc {
                         .ok_or_else(|| engine("the page did not render"))?;
                     crate::save::write_bytes_atomic(path, &png)?;
                     Ok(json!({"path": text, "page": page.unwrap_or(1)}))
-                } else if matches!(ext.as_str(), "txt" | "text") {
-                    let v = pdf_value(
-                        automation
-                            .call("text_extract", &json!({"doc": *id}))
-                            .map_err(pdf_error)?,
-                    );
-                    let body = pdf_text(&v);
-                    crate::save::write_bytes_atomic(path, body.as_bytes())?;
-                    Ok(json!({"path": text}))
                 } else if matches!(
                     ext.as_str(),
-                    "docx" | "pptx" | "rtf" | "html" | "htm" | "md" | "markdown"
+                    "xlsx"
+                        | "txt"
+                        | "text"
+                        | "docx"
+                        | "pptx"
+                        | "rtf"
+                        | "html"
+                        | "htm"
+                        | "md"
+                        | "markdown"
                 ) {
-                    let v = automation
-                        .call("doc_export_office", &json!({"doc": *id, "path": text}))
-                        .map_err(pdf_error)?;
-                    Ok(pdf_value(v))
+                    let doc = automation
+                        .session()
+                        .docs()
+                        .iter()
+                        .find(|doc| doc.id.0 == *id)
+                        .ok_or_else(|| engine("no active PDF"))?;
+                    let bytes = weave_pdf_backend::converted_copy(doc, &ext).map_err(engine)?;
+                    crate::save::write_bytes_atomic(path, &bytes)?;
+                    let format = match ext.as_str() {
+                        "text" => "txt",
+                        "htm" => "html",
+                        "markdown" => "md",
+                        name => name,
+                    };
+                    Ok(
+                        json!({"path":text, "bytes":bytes.len(),"format":format,"truncated":false,"truncated_pages":[]}),
+                    )
                 } else if ext == "pdf" {
                     automation
                         .call("doc_save", &json!({"doc": *id, "path": text}))
@@ -566,7 +579,9 @@ impl Doc {
                 } else {
                     Err(
                         CliError::new("unsupported_format", format!("cannot export PDF as .{ext}"))
-                            .suggest("use .pdf, .png, .txt, .md, .html, .docx, .pptx or .rtf"),
+                            .suggest(
+                                "use .pdf, .png, .txt, .md, .html, .docx, .xlsx, .pptx or .rtf",
+                            ),
                     )
                 }
             }

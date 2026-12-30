@@ -317,18 +317,23 @@ impl Editor {
             Self::Rich(a) => a.as_mut(),
         }
     }
-    pub(crate) fn extra_exports(&self) -> &'static [(crate::output::CopyFormat, &'static str)] {
-        use crate::output::CopyFormat;
-        match self {
-            Self::Sheet(_) => &[
-                (CopyFormat::Csv, "file.exportCsv"),
-                (CopyFormat::Html, "file.exportHtml"),
-            ],
-            Self::Slides(_) => &[
-                (CopyFormat::Png, "file.exportPng"),
-                (CopyFormat::Potx, "file.saveTemplate"),
-            ],
-            _ => &[],
+    pub(crate) fn extra_exports(&self) -> crate::chrome::ExportMenu {
+        use crate::{chrome::ExportMenu, output::CopyFormat::*};
+        ExportMenu {
+            paged: matches!(self, Self::Word(_) | Self::Slides(_) | Self::Pdf(_)),
+            formats: match self {
+                Self::Pdf(_) => &[Docx, Xlsx, Pptx, Html, Markdown, Text, Rtf],
+                Self::Word(_) => &[Odt, Html, Markdown, Text, Rtf],
+                Self::Sheet(_) => &[Tsv],
+                Self::Slides(_) => &[Ppsx, Text, Rtf],
+                Self::TextFile(_) => &[Docx, Html, Rtf],
+                Self::Rich(_) => &[Docx, Markdown, Text, Rtf],
+            },
+            quick: match self {
+                Self::Sheet(_) => &[(Csv, "file.exportCsv"), (Html, "file.exportHtml")],
+                Self::Slides(_) => &[(Png, "file.exportPng"), (Potx, "file.saveTemplate")],
+                _ => &[],
+            },
         }
     }
 
@@ -338,7 +343,13 @@ impl Editor {
         let extra_exports = self.extra_exports();
         let ctx = ui.ctx().clone();
         let ribbon = self.ribbon();
-        let tabs = ribbon.ribbon_tabs(&ctx);
+        let mut tabs = ribbon.ribbon_tabs(&ctx);
+        if extra_exports.paged && !tabs.tabs.is_empty() {
+            tabs.tabs.push(weave_ribbon::Tab::new(
+                "weave.export_pages",
+                crate::language::tr("导出图片"),
+            ));
+        }
         let (can_undo, can_redo) = ribbon.undo_redo();
         let mut commands = Vec::new();
         let mut row = weave_ribbon::Response::default();
@@ -364,7 +375,14 @@ impl Editor {
                 });
             });
         if let Some(event) = row.event {
-            ribbon.ribbon_event(event);
+            match &event {
+                weave_ribbon::Event::Clicked(id) | weave_ribbon::Event::DoubleClicked(id)
+                    if id == "weave.export_pages" =>
+                {
+                    commands.push((id.clone(), serde_json::Value::Null));
+                }
+                _ => ribbon.ribbon_event(event),
+            }
         }
         ribbon.ribbon_tab_rects(row.rects);
         commands

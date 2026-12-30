@@ -1,5 +1,41 @@
 //! PDF document operations for the shared Weave workspace.
 //! This adapter does not create windows or own file paths.
+mod spreadsheet;
+use spreadsheet::spreadsheet;
+
+/// Prepare a converted copy from the active document. Desktop and CLI both
+/// validate the whole result before writing the destination.
+pub fn converted_copy(doc: &pdfcraft_engine::Document, ext: &str) -> Result<Vec<u8>, String> {
+    use pdfcraft_engine::compare::OfficeFormat;
+    const NO_TEXT: &str = "未检测到可提取的文字，请先运行 OCR 识别扫描件";
+    doc.check_copying().map_err(|e| e.to_string())?;
+    match ext {
+        "xlsx" => return spreadsheet(doc),
+        "txt" | "text" => {
+            let pages = (0..doc.info.pages.len()).collect::<Vec<_>>();
+            let text = pdfcraft_engine::export::Exporter::from_source(doc.text_export_source()?)
+                .text_of(&pages)?;
+            if text.trim().is_empty() {
+                return Err(NO_TEXT.into());
+            }
+            return Ok(text.into_bytes());
+        }
+        _ => {}
+    }
+    let target = OfficeFormat::from_extension(ext).ok_or("此文件不支持所选导出格式")?;
+    let output = doc.export_office_checked(target);
+    if output.truncated_pages.is_empty()
+        && !output.has_text
+        && matches!(target, OfficeFormat::Rtf | OfficeFormat::Markdown)
+    {
+        return Err(NO_TEXT.into());
+    }
+    if !output.truncated_pages.is_empty() || output.bytes.is_empty() {
+        return Err("部分页面无法完整读取，请先拆分文档后重试".into());
+    }
+    Ok(output.bytes)
+}
+
 use pdfcraft_engine::Session;
 pub use pdfcraft_engine::{DocId, Edit};
 use std::{collections::HashMap, sync::Arc};

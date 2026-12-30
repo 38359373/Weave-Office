@@ -53,6 +53,7 @@ pub struct Document {
 }
 #[derive(Default)]
 pub struct Host {
+    pdf_tools: crate::pdf_tools::Library,
     pub workspace: Workspace,
     pub documents: HashMap<TabId, Document>,
     clipboard: Clipboard,
@@ -60,6 +61,13 @@ pub struct Host {
     output_paths: Arc<RwLock<HashSet<PathBuf>>>,
 }
 impl Host {
+    pub(crate) fn desktop() -> Self {
+        Self {
+            pdf_tools: crate::pdf_tools::Library::desktop(),
+            ..Default::default()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_clipboard(clipboard: Clipboard) -> Self {
         Self {
@@ -136,6 +144,16 @@ impl Host {
             Ok(())
         })
     }
+    /// Recheck live document paths after background rendering and before publishing.
+    pub fn publish_pages(&self, staged: crate::page_export::Staged) -> Result<(), String> {
+        let protected = self
+            .output_paths
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let files = checked_destinations(staged.files, staged.overwrite, &protected)?;
+        publish_staged(files, staged.overwrite)
+    }
+
     /// Native Save confirms one overwrite. Folder exports never replace existing files.
     pub fn office_export_writer(&self) -> crate::office_files::OfficeExportWriter {
         let paths = self.output_paths.clone();
@@ -152,6 +170,7 @@ impl Host {
         files.install_exports(editor, self.office_export_writer());
         if let Editor::Pdf(app) = editor {
             app.set_host_export_writer(self.export_writer());
+            self.pdf_tools.attach(app);
         }
         files
     }
@@ -388,6 +407,7 @@ impl Host {
             .is_some_and(|d| d.recovered || d.editor.dirty())
     }
     pub fn sync_dirty(&mut self) {
+        self.pdf_tools.sync(&mut self.documents);
         for (&id, doc) in &self.documents {
             self.workspace
                 .sync_dirty(id, doc.recovered || doc.editor.dirty());
@@ -553,6 +573,33 @@ fn export_office_files(
     overwrite: bool,
     protected: &HashSet<PathBuf>,
 ) -> Result<(), String> {
+    let resolved = checked_destinations(
+        outputs
+            .iter()
+            .map(|(path, bytes)| (path.clone(), bytes))
+            .collect(),
+        overwrite,
+        protected,
+    )?;
+    let mut staged = Vec::with_capacity(resolved.len());
+    for (path, bytes) in resolved {
+        let parent = path.parent().ok_or("导出目标缺少父目录")?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|error| format!("无法准备 {}：{error}", path.display()))?;
+        temporary
+            .write_all(bytes)
+            .and_then(|_| temporary.as_file().sync_all())
+            .map_err(|error| format!("无法暂存 {}：{error}", path.display()))?;
+        staged.push((path, temporary.into_temp_path()));
+    }
+    publish_staged(staged, overwrite)
+}
+
+fn checked_destinations<T>(
+    outputs: Vec<(PathBuf, T)>,
+    overwrite: bool,
+    protected: &HashSet<PathBuf>,
+) -> Result<Vec<(PathBuf, T)>, String> {
     if outputs.is_empty() || (overwrite && outputs.len() != 1) {
         return Err("导出文件数量与覆盖策略不符".into());
     }
@@ -566,7 +613,7 @@ fn export_office_files(
     // detects dangling symlinks, which must not be replaced by a folder export.
     for (path, bytes) in outputs {
         if !overwrite {
-            match std::fs::symlink_metadata(path) {
+            match std::fs::symlink_metadata(&path) {
                 Ok(_) => {
                     return Err(format!(
                         "导出目标已存在，请选择其他文件夹：{}",
@@ -577,7 +624,7 @@ fn export_office_files(
                 Err(error) => return Err(format!("无法检查 {}：{error}", path.display())),
             }
         }
-        let path = canonical_destination(path)?;
+        let path = canonical_destination(&path)?;
         if protected.contains(&path) || live_protected.contains(&path) {
             return Err("写入目标已在标签中打开，请选择其他文件名".into());
         }
@@ -589,17 +636,13 @@ fn export_office_files(
         }
         resolved.push((path, bytes));
     }
-    let mut staged = Vec::with_capacity(resolved.len());
-    for (path, bytes) in resolved {
-        let parent = path.parent().ok_or("导出目标缺少父目录")?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)
-            .map_err(|error| format!("无法准备 {}：{error}", path.display()))?;
-        temporary
-            .write_all(bytes)
-            .and_then(|_| temporary.as_file().sync_all())
-            .map_err(|error| format!("无法暂存 {}：{error}", path.display()))?;
-        staged.push((path, temporary));
-    }
+    Ok(resolved)
+}
+
+fn publish_staged(
+    staged: Vec<(PathBuf, tempfile::TempPath)>,
+    overwrite: bool,
+) -> Result<(), String> {
     for (committed, (path, temporary)) in staged.into_iter().enumerate() {
         let result = if overwrite {
             temporary.persist(&path)

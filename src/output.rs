@@ -13,9 +13,34 @@ pub enum CopyFormat {
     Html,
     Png,
     Potx,
+    Docx,
+    Xlsx,
+    Pptx,
+    Text,
+    Markdown,
+    Rtf,
+    Odt,
+    Ppsx,
+    Tsv,
 }
 
 impl CopyFormat {
+    pub fn from_export_extension(ext: &str) -> Option<Self> {
+        Some(match ext {
+            "html" | "htm" => Self::Html,
+            "docx" => Self::Docx,
+            "xlsx" => Self::Xlsx,
+            "pptx" => Self::Pptx,
+            "txt" => Self::Text,
+            "md" => Self::Markdown,
+            "rtf" => Self::Rtf,
+            "odt" => Self::Odt,
+            "ppsx" => Self::Ppsx,
+            "tsv" => Self::Tsv,
+            _ => return None,
+        })
+    }
+
     pub fn extension(self) -> &'static str {
         match self {
             Self::Pdf => "pdf",
@@ -23,6 +48,15 @@ impl CopyFormat {
             Self::Html => "html",
             Self::Png => "png",
             Self::Potx => "potx",
+            Self::Docx => "docx",
+            Self::Xlsx => "xlsx",
+            Self::Pptx => "pptx",
+            Self::Text => "txt",
+            Self::Markdown => "md",
+            Self::Rtf => "rtf",
+            Self::Odt => "odt",
+            Self::Ppsx => "ppsx",
+            Self::Tsv => "tsv",
         }
     }
 
@@ -33,6 +67,15 @@ impl CopyFormat {
             Self::Html => "导出当前表为 HTML",
             Self::Png => "导出当前幻灯片为 PNG",
             Self::Potx => "保存为演示模板",
+            Self::Docx => "Word (.docx)",
+            Self::Xlsx => "Excel (.xlsx)",
+            Self::Pptx => "PowerPoint (.pptx)",
+            Self::Text => "纯文本 (.txt)",
+            Self::Markdown => "Markdown (.md)",
+            Self::Rtf => "RTF (.rtf)",
+            Self::Odt => "OpenDocument (.odt)",
+            Self::Ppsx => "幻灯片放映 (.ppsx)",
+            Self::Tsv => "制表符分隔文本 (.tsv)",
         })
     }
 
@@ -52,14 +95,54 @@ pub fn copy_bytes(editor: &mut Editor, format: CopyFormat) -> Result<Vec<u8>, St
     }
     editor.flush()?;
     match (editor, format) {
-        (Editor::Sheet(app), CopyFormat::Csv | CopyFormat::Html) => {
+        (Editor::Sheet(app), CopyFormat::Csv | CopyFormat::Html | CopyFormat::Tsv) => {
             let active = app.session.active().ok_or("没有打开的表格")?;
             gridcraft_engine::io::save_bytes(&active.wb, &format!("sheet.{}", format.extension()))
                 .map_err(|error| error.to_string())
         }
-        (Editor::Slides(app), CopyFormat::Potx) => {
+        (Editor::Pdf(app), format) => {
+            let (_, id) = app.active_ids().ok_or("没有打开的 PDF")?;
+            let doc = app.session.get(id).ok_or("没有打开的 PDF")?;
+            weave_pdf_backend::converted_copy(doc, format.extension())
+                .map_err(|error| crate::language::tr(&error).to_owned())
+        }
+        (
+            Editor::Word(app),
+            CopyFormat::Text
+            | CopyFormat::Markdown
+            | CopyFormat::Html
+            | CopyFormat::Rtf
+            | CopyFormat::Odt,
+        ) => wordcraft_engine::io::save_bytes(
+            &format!("document.{}", format.extension()),
+            &app.session.doc,
+        ),
+        (
+            Editor::Rich(app),
+            CopyFormat::Docx | CopyFormat::Text | CopyFormat::Markdown | CopyFormat::Rtf,
+        ) => {
+            let doc = wordcraft_engine::io::import_html(
+                app.text(),
+                app.path().and_then(std::path::Path::parent),
+                &Default::default(),
+            );
+            wordcraft_engine::io::save_bytes(&format!("document.{}", format.extension()), &doc)
+        }
+        (Editor::TextFile(app), CopyFormat::Docx | CopyFormat::Html | CopyFormat::Rtf) => {
+            let name = if app.kind == weave_text_editor::Kind::Markdown {
+                "note.md"
+            } else {
+                "note.txt"
+            };
+            let doc = wordcraft_engine::io::open_bytes(name, app.text().as_bytes())?;
+            wordcraft_engine::io::save_bytes(&format!("document.{}", format.extension()), &doc)
+        }
+        (
+            Editor::Slides(app),
+            CopyFormat::Potx | CopyFormat::Ppsx | CopyFormat::Text | CopyFormat::Rtf,
+        ) => {
             let active = app.session.active().ok_or("没有打开的演示文稿")?;
-            deckcraft_engine::cmd::file::save_bytes(&active.doc, "potx")
+            deckcraft_engine::cmd::file::save_bytes(&active.doc, format.extension())
                 .map_err(|error| error.to_string())
         }
         (Editor::Slides(app), CopyFormat::Png) => {

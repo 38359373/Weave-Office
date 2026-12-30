@@ -689,17 +689,36 @@ fn pdf_exports_write_actual_markdown_and_html_and_refuse_wrong_formats() {
             "at:=[72,72]",
         ],
     );
-    for name in ["out.md", "out.markdown", "out.html", "out.htm"] {
+    ok(
+        d,
+        &[
+            "run",
+            "p.pdf",
+            "doc_watermark",
+            "text=INTERNAL",
+            "tiled:=true",
+        ],
+    );
+    ok(d, &["export", "p.pdf", "out.xlsx"]);
+    let cells = ok(d, &["view", "out.xlsx", "text"]).to_string();
+    assert!(
+        cells.contains("Hello PDF") && !cells.contains("INTERNAL"),
+        "{cells}"
+    );
+    for name in ["out.md", "out.markdown", "out.html", "out.htm", "out.txt"] {
         ok(d, &["export", "p.pdf", name]);
         let text = std::fs::read_to_string(d.join(name)).unwrap();
-        assert!(text.contains("Hello PDF"), "{name}: {text}");
+        assert!(
+            text.contains("Hello PDF") && !text.contains("INTERNAL"),
+            "{name}: {text}"
+        );
         assert!(!text.starts_with("%PDF"));
         if name.contains(".htm") {
             assert!(text.contains("<html"));
         }
     }
     let before = std::fs::read(d.join("p.pdf")).unwrap();
-    for name in ["p.pdf", "bad.xlsx"] {
+    for name in ["p.pdf", "bad.xls"] {
         err(d, &["export", "p.pdf", name], "");
     }
     err(

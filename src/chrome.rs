@@ -58,12 +58,19 @@ pub(crate) fn set_recent(ctx: &egui::Context, recent: &[PathBuf]) {
 
 /// Draw the compact controls before an editor's ribbon tabs.
 pub fn toolbar(ui: &mut egui::Ui, can_undo: bool, can_redo: bool) -> Vec<Command> {
-    draw_toolbar(ui, true, can_undo, can_redo, &[])
+    draw_toolbar(ui, true, can_undo, can_redo, ExportMenu::default())
 }
 
 /// Draw the same controls on the start page, with document actions unavailable.
 pub fn toolbar_for_home(ui: &mut egui::Ui) -> Vec<Command> {
-    draw_toolbar(ui, false, false, false, &[])
+    draw_toolbar(ui, false, false, false, ExportMenu::default())
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ExportMenu {
+    pub quick: &'static [(CopyFormat, &'static str)],
+    pub paged: bool,
+    pub formats: &'static [CopyFormat],
 }
 
 pub(crate) fn draw_toolbar(
@@ -71,7 +78,7 @@ pub(crate) fn draw_toolbar(
     has_document: bool,
     can_undo: bool,
     can_redo: bool,
-    extra_exports: &[(CopyFormat, &str)],
+    exports: ExportMenu,
 ) -> Vec<Command> {
     let navigation_enabled = !ui.ctx().data(|data| {
         data.get_temp::<bool>(egui::Id::unique("weave-host-navigation-blocked"))
@@ -133,7 +140,43 @@ pub(crate) fn draw_toolbar(
             "file.exportPdf",
             has_document,
         );
-        for (format, command) in extra_exports {
+        if exports.paged {
+            menu_item(
+                ui,
+                &mut commands,
+                "导出长图…",
+                "weave.export_long",
+                has_document,
+            );
+            menu_item(
+                ui,
+                &mut commands,
+                "逐页导出…",
+                "weave.export_pages",
+                has_document,
+            );
+        }
+        if !exports.formats.is_empty() {
+            ui.menu_button(tr("导出为其他格式"), |ui| {
+                for format in exports.formats {
+                    if ui
+                        .button(if *format == CopyFormat::Html {
+                            "HTML (.html)"
+                        } else {
+                            format.title()
+                        })
+                        .clicked()
+                    {
+                        commands.push((
+                            "weave.export_format".into(),
+                            serde_json::json!({"format":format.extension()}),
+                        ));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        for (format, command) in exports.quick {
             menu_item(ui, &mut commands, format.title(), command, has_document);
         }
         menu_item(ui, &mut commands, "打印", "file.print", has_document);

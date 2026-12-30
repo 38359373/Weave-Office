@@ -12,6 +12,7 @@ exclude = ["integration", "vendor/wordcraft", "vendor/gridcraft", "vendor/deckcr
 resolver = "2"
 
 [dependencies]
+weave-pdf-backend = { path = "crates/pdf-backend" }
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "clipboard", "links", "accesskit", "wayland", "x11"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -47,6 +48,10 @@ deckcraft-ui-egui = { path = "vendor/deckcraft/crates/ui-egui", default-features
 deckcraft-engine = { path = "vendor/deckcraft/crates/engine" }
 pdfcraft-ui-egui = { path = "vendor/pdfcraft/crates/ui-egui", default-features = false, features = ["shared-font-assets", "host-ribbon"] }
 pdfcraft-engine = { path = "vendor/pdfcraft/crates/engine" }
+pdfcraft-render = { path = "vendor/pdfcraft/crates/render" }
+png = "0.18"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
 pdfcraft-print = { path = "vendor/pdfcraft/crates/print" }
 pdfcraft-platform = { path = "vendor/pdfcraft/crates/platform" }
 craft-quit = { git = "https://github.com/storytold/craft-libs", rev = "c5a1cbfb5f9049f9270955caffb5bee5997aebf7", features = ["egui"] }
