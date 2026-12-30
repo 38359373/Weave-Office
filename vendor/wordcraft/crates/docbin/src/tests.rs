@@ -655,6 +655,55 @@ fn font_and_size_from_style_and_direct() {
 }
 
 #[test]
+fn mixed_script_font_and_character_metrics() {
+    let spec = RichSpec {
+        text: "中文 A2\r",
+        styles: vec![(1, 0x0FFF, "Normal", Vec::new(), grpprl(&[(0x4A50, &1u16.to_le_bytes())]))],
+        fonts: vec!["Arial", "宋体", "黑体"],
+        chpx_runs: vec![
+            (
+                0,
+                grpprl(&[
+                    (0x4A4F, &0u16.to_le_bytes()),
+                    (0x4A50, &2u16.to_le_bytes()),
+                    (0x8840, &(-10i16).to_le_bytes()),
+                    (0x4852, &85u16.to_le_bytes()),
+                    (0x484B, &24u16.to_le_bytes()),
+                    (0x4845, &3i16.to_le_bytes()),
+                ]),
+            ),
+            (4, grpprl(&[(0x2A48, &[1])])),
+        ],
+        papx_entries: vec![(0, 0, Vec::new())],
+    };
+    let doc = read(&rich_doc(&spec)).expect("opens");
+    assert_eq!(doc.styles.styles[0].chr.font_ea.as_deref(), Some("宋体"));
+    let runs = &para0(&doc).runs;
+    let p = &runs[0].props;
+    assert_eq!(p.font.as_deref(), Some("Arial"));
+    assert_eq!(p.font_ea.as_deref(), Some("黑体"));
+    assert_eq!((p.spacing, p.scale, p.kern), (Some(-0.5), Some(85.0), Some(12.0)));
+    assert_eq!(p.position, Some(1.5));
+    assert_eq!(p.vert_align, None);
+    assert_eq!(runs[1].props.vert_align, Some(wordcraft_doc::props::VertAlign::Superscript));
+}
+
+#[test]
+fn default_fonts_follow_the_stylesheet_header() {
+    let mut table = [0u8; 20];
+    table[0] = 18;
+    table[14] = 1;
+    table[16] = 2;
+    let styles = crate::stsh::parse(&table, 0, 20).unwrap();
+    let sheet = crate::fmt::stylesheet(&styles, &["Other".into(), "Latin".into(), "宋体".into()]);
+    assert_eq!(sheet.default_chr.font.as_deref(), Some("Latin"));
+    assert_eq!(sheet.default_chr.font_ea.as_deref(), Some("宋体"));
+    table[0] = 4;
+    let short = crate::stsh::parse(&table, 0, 20).unwrap();
+    assert_eq!((short.ascii, short.east_asian), (None, None));
+}
+
+#[test]
 fn paragraph_props_and_heading_style() {
     let spec = RichSpec {
         text: "centered\rplain\r",

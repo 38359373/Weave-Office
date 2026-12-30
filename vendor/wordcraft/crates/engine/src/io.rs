@@ -418,15 +418,22 @@ pub fn open_path_in(path: &std::path::Path, password: Option<&str>, region: &wor
     let bytes = read_document(path)?;
     let name = path.to_string_lossy();
     if matches!(ext_of(&name).as_str(), "html" | "htm" | "xhtml") {
-        // Pictures referenced by a relative path load from beside the HTML file.
-        let images = LocalImages::new(path.parent().unwrap_or(std::path::Path::new("")));
         let html = wordcraft_formats::html::decode(&bytes);
-        let mut doc = wordcraft_formats::html::import_on(&html, &|src| images.load(src), &region_page(region));
-        fit_pictures(&mut doc);
-        opened(&mut doc);
-        return Ok((doc, false));
+        return Ok((import_html(&html, path.parent(), region), false));
     }
     open_bytes_in(&name, &bytes, password, region)
+}
+
+/// Import an editor's current HTML, including unsaved edits. Resolve images relative to
+/// the source document with the same limits as opening an HTML file. Unsaved documents
+/// without a folder can still include embedded images.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn import_html(html: &str, directory: Option<&std::path::Path>, region: &wordcraft_geom::Region) -> Document {
+    let images = directory.map(LocalImages::new);
+    let mut doc = wordcraft_formats::html::import_on(html, &|src| images.as_ref()?.load(src), &region_page(region));
+    fit_pictures(&mut doc);
+    opened(&mut doc);
+    doc
 }
 
 /// Largest document file opened by path.

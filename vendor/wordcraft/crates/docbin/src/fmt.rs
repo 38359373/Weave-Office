@@ -19,7 +19,12 @@ const C_KUL: u16 = 0x2A3E; // underline style (Kul)
 const C_ICO: u16 = 0x2A42; // palette colour
 const C_CR: u16 = 0x6870; // explicit COLORREF
 const C_HPS: u16 = 0x4A43; // half-points
-const C_HPS_POS: u16 = 0x4845; // super/subscript by half-points
+const C_HPS_POS: u16 = 0x4845; // baseline shift in half-points
+const C_ISS: u16 = 0x2A48; // superscript / subscript
+const C_DXA_SPACE: u16 = 0x8840; // tracking in twips
+const C_CHAR_SCALE: u16 = 0x4852;
+const C_HPS_KERN: u16 = 0x484B;
+const C_FTC1: u16 = 0x4A50; // East Asian font index
 const C_FTC0: u16 = 0x4A4F; // font index
 const C_HIGHLIGHT: u16 = 0x2A0C;
 const C_ISTD: u16 = 0x4A30; // character style
@@ -241,17 +246,38 @@ pub(crate) fn apply_char(p: &mut CharProps, prl: &Prl, base: &CharProps, fonts: 
             }
         }
         C_HPS_POS => {
-            if let Some(pos) = s16_of(prl) {
-                p.vert_align = Some(match pos {
-                    pos if pos > 0 => VertAlign::Superscript,
-                    pos if pos < 0 => VertAlign::Subscript,
-                    _ => VertAlign::Baseline,
-                });
+            if let Some(pos) = s16_of(prl).filter(|n| (-3168..=3168).contains(n)) {
+                p.position = Some(f32::from(pos) / 2.0);
             }
         }
-        C_FTC0 => {
-            if let Some(name) = u16_of(prl).and_then(|i| fonts.get(i as usize)) {
-                p.font = Some(name.clone());
+        C_ISS => match prl.operand.first() {
+            Some(0) => p.vert_align = Some(VertAlign::Baseline),
+            Some(1) => p.vert_align = Some(VertAlign::Superscript),
+            Some(2) => p.vert_align = Some(VertAlign::Subscript),
+            _ => {}
+        },
+        C_DXA_SPACE => {
+            if let Some(twips) = s16_of(prl) {
+                p.spacing = Some(f32::from(twips) / 20.0);
+            }
+        }
+        C_CHAR_SCALE => {
+            if let Some(scale) = u16_of(prl).filter(|n| (1..=600).contains(n)) {
+                p.scale = Some(f32::from(scale));
+            }
+        }
+        C_HPS_KERN => {
+            if let Some(hps) = u16_of(prl).filter(|n| *n <= 3276) {
+                p.kern = Some(f32::from(hps) / 2.0);
+            }
+        }
+        C_FTC0 | C_FTC1 => {
+            if let Some(name) = u16_of(prl).and_then(|i| fonts.get(usize::from(i))).filter(|s| !s.is_empty()) {
+                if op == C_FTC1 {
+                    p.font_ea = Some(name.clone());
+                } else {
+                    p.font = Some(name.clone());
+                }
             }
         }
         C_HIGHLIGHT => {
@@ -417,10 +443,13 @@ pub(crate) fn apply_para(p: &mut ParaProps, prl: &Prl) {
 
 /// Build the model stylesheet: resolve each raw style's chain (base → this) and the ids we
 /// reference from paragraphs.
-pub(crate) fn stylesheet(raw: &[crate::stsh::RawStyle], fonts: &[String]) -> StyleSheet {
+pub(crate) fn stylesheet(styles: &crate::stsh::Styles, fonts: &[String]) -> StyleSheet {
+    let raw = &styles.records;
     let mut sheet = StyleSheet::empty();
-    // Word's base character properties: font index 0 of the table, 10 pt ([MS-DOC] sprmCHps).
-    sheet.default_chr.font = fonts.first().cloned();
+    // Keep the first-font fallback for short or corrupt stylesheet headers.
+    let lookup = |index: Option<usize>| index.and_then(|i| fonts.get(i)).filter(|s| !s.is_empty());
+    sheet.default_chr.font = lookup(styles.ascii).or_else(|| fonts.first()).cloned();
+    sheet.default_chr.font_ea = lookup(styles.east_asian).cloned();
     if sheet.default_chr.size.is_none() {
         sheet.default_chr.size = Some(10.0);
     }

@@ -231,7 +231,7 @@ pub fn read_with_password(bytes: &[u8], password: Option<&str>) -> Result<Docume
     let fonts = fib.pair(fib::pair::STTBF_FFN).map(|(f, l)| stsh::fonts(&table, f, l)).unwrap_or_default();
     let raw_styles = match fib.pair(fib::pair::STSHF) {
         Some((f, l)) => stsh::parse(&table, f, l)?,
-        None => Vec::new(),
+        None => stsh::Styles::default(),
     };
     let chpx_bins = match fib.pair(fib::pair::PLCF_BTE_CHPX) {
         Some((f, l)) => Bins::parse(&table, f, l)?,
@@ -275,7 +275,7 @@ pub fn read_with_password(bytes: &[u8], password: Option<&str>) -> Result<Docume
         chpx_bins: &chpx_bins,
         papx_bins: &papx_bins,
         fonts: &fonts,
-        raw_styles: &raw_styles,
+        raw_styles: &raw_styles.records,
         sheet: &sheet,
         notes: &[],
         marks: &[],

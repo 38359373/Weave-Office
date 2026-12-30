@@ -20,20 +20,27 @@ pub(crate) struct RawStyle {
     pub(crate) chpx: Vec<u8>,
 }
 
+#[derive(Default)]
+pub(crate) struct Styles {
+    pub(crate) records: Vec<RawStyle>,
+    pub(crate) ascii: Option<usize>,
+    pub(crate) east_asian: Option<usize>,
+}
+
 /// Parse the `STSH` at `table[fc..fc+lcb]`.
-pub(crate) fn parse(table: &[u8], fc: u32, lcb: u32) -> Result<Vec<RawStyle>, DocbinError> {
+pub(crate) fn parse(table: &[u8], fc: u32, lcb: u32) -> Result<Styles, DocbinError> {
     let fc = fc as usize;
     let lcb = lcb as usize;
     let end = fc.checked_add(lcb).ok_or_else(|| DocbinError::Malformed("STSH overflow".into()))?;
     let stsh = table.get(fc..end).ok_or_else(|| DocbinError::Malformed("STSH outside the Table stream".into()))?;
     if stsh.len() < 4 {
-        return Ok(Vec::new());
+        return Ok(Styles::default());
     }
     // LPStshi: cbStshi u16 + Stshi; the style count and the size of each Stdf are what we need.
     let cb_stshi = u16::from_le_bytes([stsh[0], stsh[1]]) as usize;
     let stshi = stsh.get(2..2 + cb_stshi).unwrap_or(&[]);
     if stshi.len() < 4 {
-        return Ok(Vec::new());
+        return Ok(Styles::default());
     }
     let cstd = u16::from_le_bytes([stshi[0], stshi[1]]) as usize;
     let cb_std_base = u16::from_le_bytes([stshi[2], stshi[3]]) as usize;
@@ -102,7 +109,12 @@ pub(crate) fn parse(table: &[u8], fc: u32, lcb: u32) -> Result<Vec<RawStyle>, Do
         }
         out.push(RawStyle { stk, istd_base, name, papx, chpx });
     }
-    Ok(out)
+    // [MS-DOC] Stshif.ftcAsci and ftcFE. Never read into the first STD when cbStshi is short.
+    let font = |offset: usize| {
+        let bytes = stshi.get(offset..offset + 2)?;
+        usize::try_from(i16::from_le_bytes([bytes[0], bytes[1]])).ok()
+    };
+    Ok(Styles { records: out, ascii: font(12), east_asian: font(14) })
 }
 
 /// Font names from the `SttbfFfn` at `table[fc..fc+lcb]` ([MS-DOC] §2.9.286): an STTB
