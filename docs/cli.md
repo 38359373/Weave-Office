@@ -28,7 +28,8 @@ Weave Office 的可执行文件本身就是命令行工具:第一个参数是下
 - `set`、`add`、`remove`、`run` 和 `batch` 支持 `--dry-run` 和 `--out 文件`。预览不写入文档。另存和导出必须选择与输入文件不同的目标。
 - 批量修改、预览和另存只接受能在当前文档内完成的编辑。直接保存、打印、导出、切换文档等命令会被拒绝。需要转换格式时，先完成编辑，再单独使用 `export`。
 - `batch` 在所有步骤成功后才写入文件。`--keep-going` 会继续检查余下步骤，任一步失败都不会提交。`--input` 和 `--commands` 二选一。使用 `--save` 可以让命令在没有修改时也保存。
-- PDF 可导出为 PNG、TXT、Markdown、HTML、DOCX、PPTX、RTF 或 PDF。修改 PDF 后使用 `--out` 时，目标须为 PDF。编辑演示模板或放映文件时，可用 `--out 副本.pptx` 保存到新文件。
+- PDF 可导出为 PNG、TXT、Markdown、HTML、DOCX、XLSX、PPTX、RTF 或 PDF。修改 PDF 后使用 `--out` 时，目标须为 PDF。编辑演示模板或放映文件时，可用 `--out 副本.pptx` 保存到新文件。
+- `weave-office export 报价单.pdf 报价单.xlsx` 按原页顺序创建工作表。识别出的金额可参与计算，带前导零的编号和看起来像公式的文字按文本保留。纯扫描件请先做 OCR。桌面版可预览并批量导出长图、逐页图片或单页 PDF。
 
 ```sh
 weave-office run report.docx text.insert "text=草稿" --dry-run --json

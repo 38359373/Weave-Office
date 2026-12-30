@@ -68,7 +68,7 @@ The **＋** button on the tab bar opens the New panel, grouped into Office docum
 - **Documents:** paragraph and character formatting, styles, tables, images, headers and footers, page breaks; WMF/EMF pictures; PDF export and printing.
 - **Spreadsheets:** multiple sheets, formulas, number formats, borders and merged cells; mixed Latin and CJK text aligned on a shared baseline; PDF export (with embedded CJK fonts) and CSV.
 - **Presentations:** slides, shapes, text boxes, images and layouts; slideshow and export.
-- **PDF:** a real editor, not just a viewer. Edit existing text and images, add text and images, annotate (notes, text boxes, markup, shapes and replies), fill in text, and insert, delete, reorder, rotate, crop, extract and split pages. See [PDF capabilities](docs/pdf-capabilities.md) (Chinese).
+- **PDF.** Edit text and images, fill in text, annotate, and insert, delete, reorder, rotate, crop, extract and split pages. Draw, type or import a signature, create or import a stamp, and save text or image watermark styles. See [PDF capabilities](docs/pdf-capabilities.md) (Chinese).
 
 All four run in a single process and share one host:
 
@@ -76,7 +76,10 @@ All four run in a single process and share one host:
 - **Unified fonts:** open fonts ship once and system fonts are scanned once; all editors share one set of UI fonts, so switching tabs no longer reloads fonts.
 - **Recent files and tabs.** Reopen a document from File → Recent files. Matching names show their folders. Remove one entry or clear the history on the start page without deleting files. Middle-click a tab to close it or right-click to copy its path.
 - **Saving changes.** If another program changes or deletes the original, Save offers to write a copy. When a recovery write fails, hover over the tab marked `!` for details.
-- **Exporting copies.** From File, export the active sheet as CSV or HTML, the current slide as PNG or the presentation as a POTX template. Exports include the latest edits and leave the source document and its unsaved state intact.
+- **Exporting copies.** The File menu includes the latest edits and leaves the source document and its unsaved state intact. Documents export to ODT, HTML, Markdown, TXT and RTF. Sheets support CSV, TSV and HTML. Presentations support a PNG of the current slide, POTX templates, PPSX shows, TXT and RTF.
+- **Page export.** Choose **Export images** in documents, presentations and PDFs. Join pages into one PNG or JPG, or write a separate PNG, JPG, TIFF or PDF per page with the original page numbers. Preview a range and adjust resolution, JPG quality, color mode and spacing between joined pages.
+- **PDF conversion.** Export to Word, Excel, PowerPoint, HTML, Markdown, TXT or RTF. Excel receives one sheet per page with detected tables and text rows. Scans need OCR for text extraction. Complex layouts and fonts may change. Use PDF or images to preserve the appearance.
+- **Saved marks.** Signatures, stamps and watermark styles can be reused across documents. The local library lives in your user settings folder, unencrypted. Weave Office does not upload it. Visible marks do not provide certificate-based signing or identity verification.
 - **Autosave and crash recovery:** the host periodically writes unsaved changes to a recovery folder; after an unexpected quit, relaunch and get them back.
 - **Unified files and dialogs:** open, save and folder pickers use the native OS panels; confirmations, errors, settings and printing are Weave's own. While a dialog is open, tabs can't be switched or closed by accident, and files opened from outside wait in a queue.
 - **Split view:** show open documents side by side, one above another, or in nested panes within one window; drag the divider to resize. Use the Split menu next to the tab bar, the tab's right-click menu (Open to the Right / Open Below), or ⌘⌥→ / ⌘⌥↓ (Ctrl+Alt on Windows and Linux); ⌘⌥W closes the focused pane without closing its document.
@@ -104,6 +107,7 @@ All four run in a single process and share one host:
 A WYSIWYG HTML editor for laying out articles, in the spirit of WeChat article editors such as 135 Editor:
 
 - **Printing and PDF export** include unsaved text and local images referenced by relative paths inside the document folder.
+- **Find and replace.** Press Ctrl+F (⌘F on macOS) in Design to search visible text. Replacements support undo and preserve link destinations and tag attributes.
 - **Open any HTML file** and switch between the **design view** (the laid-out page) and the **source view** (highlighted HTML). Both always agree.
 - **Edit in the design view:** click to place the caret, drag or Shift-click to select, double-click for a word, triple-click for a paragraph, with input-method support. Copy carries HTML and plain text; paste keeps inline styles and drops scripts.
 - **Home tab:** paragraph style, size, bold, italic, underline, strikethrough, text and highlight colors, clear formatting, alignment, line spacing and first-line indent.

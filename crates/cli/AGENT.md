@@ -137,6 +137,7 @@ weave-office add in.pdf '/page[1]' --type text text="Approved" x=400 y=40 --json
 weave-office export in.pdf page1.png --page 1
 weave-office export in.pdf notes.md
 weave-office export in.pdf notes.html
+weave-office export in.pdf tables.xlsx
 weave-office view in.pdf text
 ```
 
